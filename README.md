@@ -42,7 +42,7 @@ app/
   main.py              FastAPI 应用与错误处理
   cli.py               建机构、建账号的运维命令
 alembic/versions/20261208_0001_create_iam_totp.py
-tests/                 72 条自动化测试
+tests/                 107 条自动化测试（32 条离线单元 + 75 条端到端）
 docs/evidence/         实跑证据
 ```
 
@@ -53,6 +53,7 @@ docs/evidence/         实跑证据
 2. **待绑定密钥**：以信封加密记录写入 Redis，只保存 600 秒，confirm 成功后删除；
    Redis 值不含 Base32 明文，明文只存在于进程内。响应体不额外返回裸密钥；
    setup 的二维码 PNG 是同一 otpauth URI 的栅格化形式，不是第二份独立明文。pending 与生产记录使用不同 KEK 域：pending 密钥由 HKDF-SHA256 从主 KEK 派生，info=`member-space/totp-pending/v1`，key_version 为 `local-kek-v1-pending`，生产域不能直接解 pending 密文，反之亦然；主 KEK 仍是根。
+   setup 在写 pending 后若构造响应失败，会删除该 pending 键并返回 500 `internal_error`，不留下可继续 confirm 的半状态。
 3. **信封加密**：每条 `user_totp` 使用独立的 256 位 DEK；`secret_ciphertext` 为 AES-256-GCM 密文，
    AAD 绑定 `user_totp:{user_id}:{key_version}`；`data_key_ciphertext` 为 KEK 包装后的 DEK，
    `key_version` 单独成列，支持后续轮换时按版本解旧数据。
@@ -131,7 +132,8 @@ X-Password: <login password>
 - 未启用：409 `totp_not_enabled`；口令错误：401 `invalid_password`；码错误：401 `invalid_totp_code`；
   提交步进早于已用步进：401 `totp_code_reused`。
 - 成功：软删除 `user_totp`、保留两段密文供审计、`users.totp_enabled=false`，返回 `disabled_at`。
-  关闭保留密文而非物理清除；软删除行不参与校验，如需物理清除可加定期清理任务。
+  关闭保留密文而非物理清除；软删除行不参与校验。按合规要求清理时执行
+  `python -m app.cli purge-disabled-totp --older-than-days 30`，物理删除 `deleted_at` 早于阈值的行。
 
 ### 4.5 其他
 
@@ -166,6 +168,17 @@ python -c "import os,base64;print(base64.b64encode(os.urandom(32)).decode())"
 KEK 不合法时启动直接报配置错误，错误消息带上述生成命令。
 
 ## 6. 本地运行
+
+核心逻辑可离线自证（无需 Docker、PostgreSQL 或 Redis）：
+
+```bash
+pwsh ./scripts/verify-unit.ps1       # Windows PowerShell 可直接 & ./scripts/verify-unit.ps1
+bash scripts/verify-unit.sh          # Linux / macOS
+```
+
+期望输出 `32 passed`。该子集覆盖 KEK 校验、信封 seal/open 与 AAD、pending/生产域隔离、
+TOTP 步进与 ±1 窗口、错误码映射和配置解析。全量 `107` 项另需 PostgreSQL 16/Redis，
+由下一节的一键脚本执行；首次拉镜像需要联网，镜像缓存后测试阶段不再访问网络。
 
 ### 6.1 一键复现（推荐）
 
@@ -210,6 +223,9 @@ python -m app.cli create-user --org-code acme --login-name member.one \
   --display-name "Member One" --role member --password-env SEED_PASSWORD
 python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
 curl http://127.0.0.1:8000/healthz
+
+# 物理清理 30 天前关闭的 TOTP 行（按合规窗口执行）
+python -m app.cli purge-disabled-totp --older-than-days 30
 ```
 
 ## 7. 测试
@@ -224,7 +240,8 @@ export TEST_REDIS_URL="redis://127.0.0.1:6379/5"
 python -m pytest -v
 ```
 
-当前结果：72 passed。证据见 `docs/evidence/pytest-run.txt` 与 `docs/evidence/pytest-junit.xml`。
+当前结果：`107 passed`（32 条离线单元 + 75 条端到端）。证据见
+`docs/evidence/pytest-run.txt`、`docs/evidence/pytest-junit.xml` 与 `docs/evidence/unit-run.txt`。
 四条验收标准的对应测试：
 
 | 验收 | 测试 |
@@ -246,6 +263,8 @@ python -m pytest -v
 - `tests/test_flow.py::test_disable_conflicting_body_and_header_is_rejected`
 - `tests/test_flow.py::test_headers_are_ignored_when_switch_is_off`
 - `tests/test_flow.py::test_setup_response_disables_caching`
+- `tests/test_flow.py::test_setup_failure_cleans_pending_key`
+- `tests/test_cli_purge.py::test_purge_disabled_totp_only_removes_rows_older_than_cutoff`
 - `tests/test_flow.py::test_confirm_rejects_older_step_for_active_row`
 - `tests/test_flow.py::test_disable_second_close_same_step_is_not_enabled`
 - `tests/test_flow.py::test_confirm_calls_recovery_stub_once`；同窗口/旧步进：`test_same_step_code_is_accepted`、`test_disable_rejects_older_step`
@@ -297,4 +316,5 @@ confirm 已先提交 TOTP 绑定，再调用本边界；边界抛异常时只记
 - 登录、confirm、disable 共享旧步进拒绝：只拒步进小于已用值的码，同一窗口同一步进可重复提交。
 - 关闭后保留 `secret_ciphertext`/`data_key_ciphertext` 与 `key_version`，仅以 `deleted_at` 标记失效；
   登录只读取 active 行，关闭为校验旧步进读取最新一行（含软删）并在验码后判启用状态，
-  空载荷在信封层被拒绝（`inactive seal`）。
+  空载荷在信封层被拒绝（`inactive seal`）。保留的密文需按合规窗口用
+  `purge-disabled-totp --older-than-days N` 物理清理。

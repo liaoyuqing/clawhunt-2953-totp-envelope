@@ -23,13 +23,11 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL", "")
 TEST_REDIS_URL = os.environ.get("TEST_REDIS_URL", "")
-if not TEST_DATABASE_URL or not TEST_REDIS_URL:
-    raise RuntimeError(
-        "TEST_DATABASE_URL and TEST_REDIS_URL must be exported before running pytest"
-    )
+HAS_EXTERNAL_SERVICES = bool(TEST_DATABASE_URL and TEST_REDIS_URL)
 
-os.environ["DATABASE_URL"] = TEST_DATABASE_URL
-os.environ["REDIS_URL"] = TEST_REDIS_URL
+if HAS_EXTERNAL_SERVICES:
+    os.environ["DATABASE_URL"] = TEST_DATABASE_URL
+    os.environ["REDIS_URL"] = TEST_REDIS_URL
 os.environ.setdefault("APP_ENV", "test")
 os.environ.setdefault("JWT_SECRET", secrets.token_urlsafe(48))
 os.environ.setdefault(
@@ -42,9 +40,26 @@ os.environ.setdefault("APP_TOTP_REQUIRED_ROLES", "sys_admin,executive,ops_superv
 os.environ.setdefault("APP_TOTP_VERIFY_WINDOW", "1")
 
 
+def pytest_collection_modifyitems(
+    config: pytest.Config, items: list[pytest.Item]
+) -> None:
+    """Keep the offline unit subset runnable without PostgreSQL or Redis."""
+    if HAS_EXTERNAL_SERVICES:
+        return
+    skip_integration = pytest.mark.skip(
+        reason="TEST_DATABASE_URL and TEST_REDIS_URL are required for integration tests"
+    )
+    for item in items:
+        if "unit" not in item.keywords:
+            item.add_marker(skip_integration)
+
+
 @pytest.fixture(scope="session", autouse=True)
 def migrated_database() -> Iterator[None]:
     """Rebuild the test schema from the Alembic migration once per session."""
+    if not HAS_EXTERNAL_SERVICES:
+        yield
+        return
     admin_engine = create_engine(TEST_DATABASE_URL, isolation_level="AUTOCOMMIT")
     with admin_engine.connect() as connection:
         connection.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
@@ -60,6 +75,9 @@ def migrated_database() -> Iterator[None]:
 @pytest.fixture(autouse=True)
 def clean_state(migrated_database: None) -> Iterator[None]:
     """Empty the business tables and pending Redis keys before every test."""
+    if not HAS_EXTERNAL_SERVICES:
+        yield
+        return
     from app.db import get_engine
     from app.redis_store import get_redis
 

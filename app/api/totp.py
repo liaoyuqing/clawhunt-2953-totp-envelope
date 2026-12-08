@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 
 import redis
 from fastapi import APIRouter, Body, Depends, Header, Response
+from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -99,7 +100,7 @@ def setup_totp(
     settings: Settings = Depends(get_settings),
     pending_kms: KmsClient = Depends(get_pending_kms),
     redis_client: redis.Redis = Depends(get_redis),
-) -> TotpSetupResponse:
+) -> TotpSetupResponse | JSONResponse:
     """Create a pending 160-bit secret and return the otpauth URI and QR PNG.
 
     An encrypted pending record is written to Redis under
@@ -117,33 +118,51 @@ def setup_totp(
         user.login_name,
         settings.totp_issuer,
     )
-    qr_png_base64 = render_qr_png_base64(uri)
     ttl = settings.totp_pending_ttl_seconds
-    sealed = seal_pending(secret, user.id, pending_kms)
-    pending_payload = {
-        "v": 1,
-        "key_version": sealed.key_version,
-        "ciphertext": sealed.secret_ciphertext,
-        "data_key_ciphertext": sealed.data_key_ciphertext,
-        "org_code": context.org.org_code,
-        "login_name": user.login_name,
-        "issued_at": datetime.now(timezone.utc).isoformat(),
-    }
-    redis_client.set(
-        pending_key(user.id),
-        json.dumps(pending_payload),
-        ex=ttl,
-    )
-    logger.info(
-        "totp.setup.issued user_id=%s ttl_seconds=%s", user.id, ttl
-    )
-    response.headers.update({"Cache-Control": "no-store", "Pragma": "no-cache"})
-    return TotpSetupResponse(
-        otpauth_uri=uri,
-        qr_png_base64=qr_png_base64,
-        issuer=settings.totp_issuer,
-        expires_in=ttl,
-    )
+    pending = pending_key(user.id)
+    try:
+        qr_png_base64 = render_qr_png_base64(uri)
+        sealed = seal_pending(secret, user.id, pending_kms)
+        pending_payload = {
+            "v": 1,
+            "key_version": sealed.key_version,
+            "ciphertext": sealed.secret_ciphertext,
+            "data_key_ciphertext": sealed.data_key_ciphertext,
+            "org_code": context.org.org_code,
+            "login_name": user.login_name,
+            "issued_at": datetime.now(timezone.utc).isoformat(),
+        }
+        redis_client.set(pending, json.dumps(pending_payload), ex=ttl)
+        logger.info(
+            "totp.setup.issued user_id=%s ttl_seconds=%s", user.id, ttl
+        )
+        response.headers.update(
+            {"Cache-Control": "no-store", "Pragma": "no-cache"}
+        )
+        return TotpSetupResponse(
+            otpauth_uri=uri,
+            qr_png_base64=qr_png_base64,
+            issuer=settings.totp_issuer,
+            expires_in=ttl,
+        )
+    except Exception:
+        try:
+            redis_client.delete(pending)
+        except Exception:
+            logger.warning(
+                "totp.setup.pending_cleanup_failed user_id=%s",
+                user.id,
+                exc_info=True,
+            )
+        logger.warning("totp.setup.failed user_id=%s", user.id, exc_info=True)
+        return JSONResponse(
+            status_code=500,
+            content={
+                "code": "internal_error",
+                "message": "TOTP setup could not be completed.",
+            },
+            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+        )
 
 @router.post("/me/totp/confirm", response_model=TotpConfirmResponse)
 def confirm_totp(

@@ -4,8 +4,9 @@
 
 | 文件 | 内容 |
 | --- | --- |
-| `pytest-run.txt` | `python -m pytest -v` 的完整输出，72 passed |
+| `pytest-run.txt` | `python -m pytest -v` 的完整输出，107 passed |
 | `pytest-junit.xml` | 同一轮测试的 JUnit XML，供 CI/复核工具读取 |
+| `unit-run.txt` | 离线单元子集的完整输出，32 passed |
 | `alembic-current.txt` | 测试库迁移版本，应为 `20261208_0001 (head)` |
 | `schema.txt` | 三张业务表的列、默认值、索引定义 |
 | `repo-check.txt` | 文件清单、依赖版本、凭据模式扫描结果 |

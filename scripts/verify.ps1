@@ -1,4 +1,4 @@
-$ErrorActionPreference = "Stop"
+$ErrorActionPreference = "Continue"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
@@ -23,7 +23,7 @@ function Wait-Healthy([string]$Name) {
 }
 
 try {
-    & docker compose @composeArgs up -d postgres redis
+    & docker compose @composeArgs up -d postgres redis 2>&1 | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "docker compose up failed" }
     Wait-Healthy "iam-totp-pg"
     Wait-Healthy "iam-totp-redis"

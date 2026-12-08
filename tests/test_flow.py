@@ -667,3 +667,18 @@ def test_setup_response_disables_caching(client) -> None:
     assert response.status_code == 200, response.text
     assert response.headers["cache-control"] == "no-store"
     assert response.headers["pragma"] == "no-cache"
+
+def test_setup_failure_cleans_pending_key(client, monkeypatch) -> None:
+    from app.redis_store import get_redis, pending_key
+
+    seed = seed_users()
+    token = access_token(client, seed, seed.member_login)
+
+    def boom(**kwargs):
+        raise RuntimeError("forced response construction failure")
+
+    monkeypatch.setattr("app.api.totp.TotpSetupResponse", boom)
+    response = client.post("/api/iam/me/totp/setup", headers=bearer(token))
+    assert response.status_code == 500
+    assert response.json()["code"] == "internal_error"
+    assert get_redis().exists(pending_key(seed.member_id)) == 0

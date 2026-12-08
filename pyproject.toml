@@ -31,4 +31,7 @@ packages = ["app", "app.api", "app.crypto", "app.services"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-ra"
+addopts = "-ra --strict-markers"
+markers = [
+  "unit: in-process tests that do not require PostgreSQL or Redis",
+]

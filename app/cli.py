@@ -9,11 +9,12 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from app.db import get_session_factory
-from app.models import Organization, User
+from app.models import Organization, User, UserTotp
 from app.security import hash_password
 
 
@@ -73,6 +74,27 @@ def _create_user(args: argparse.Namespace) -> int:
     return 0
 
 
+def _purge_disabled(args: argparse.Namespace) -> int:
+    """Physically remove soft-deleted TOTP rows older than the cutoff."""
+    if args.older_than_days < 1:
+        print("error: --older-than-days must be at least 1", file=sys.stderr)
+        return 2
+    cutoff = datetime.now(timezone.utc) - timedelta(days=args.older_than_days)
+    with get_session_factory()() as session:
+        result = session.execute(
+            delete(UserTotp).where(
+                UserTotp.deleted_at.is_not(None),
+                UserTotp.deleted_at < cutoff,
+            )
+        )
+        session.commit()
+        print(
+            f"purged {result.rowcount} disabled TOTP rows "
+            f"deleted before {cutoff.isoformat()}"
+        )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m app.cli")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -89,6 +111,10 @@ def main(argv: list[str] | None = None) -> int:
     user_parser.add_argument("--role", action="append", default=[])
     user_parser.add_argument("--password-env", default="SEED_PASSWORD")
     user_parser.set_defaults(handler=_create_user)
+
+    purge_parser = subparsers.add_parser("purge-disabled-totp")
+    purge_parser.add_argument("--older-than-days", type=int, required=True)
+    purge_parser.set_defaults(handler=_purge_disabled)
 
     args = parser.parse_args(argv)
     return int(args.handler(args))
