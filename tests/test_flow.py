@@ -682,3 +682,65 @@ def test_setup_failure_cleans_pending_key(client, monkeypatch) -> None:
     assert response.status_code == 500
     assert response.json()["code"] == "internal_error"
     assert get_redis().exists(pending_key(seed.member_id)) == 0
+
+def test_confirm_step_and_row_commit_atomically(client, monkeypatch) -> None:
+    """A failed commit must leave no active row, no flag and the old step."""
+    from datetime import datetime, timedelta, timezone
+
+    from fastapi.testclient import TestClient
+    from sqlalchemy.orm import Session
+
+    from app.db import get_session_factory
+    from app.main import app
+    from app.models import User, UserTotp
+    from app.services.totp import current_step
+
+    seed = seed_users()
+    old_id = uuid.uuid4()
+    old_step = current_step() - 5
+    with get_session_factory()() as session:
+        session.add(
+            UserTotp(
+                id=old_id,
+                org_id=seed.org_id,
+                user_id=seed.member_id,
+                secret_ciphertext="legacy-ciphertext-value",
+                data_key_ciphertext="legacy-wrapped-key-value",
+                key_version="local-kek-v1",
+                confirmed_at=datetime.now(timezone.utc),
+                last_used_step=old_step,
+                deleted_at=datetime.now(timezone.utc) - timedelta(days=1),
+            )
+        )
+        session.commit()
+
+    token = access_token(client, seed, seed.member_login)
+    setup = client.post("/api/iam/me/totp/setup", headers=bearer(token))
+    assert setup.status_code == 200, setup.text
+    otp_code = code_for(parse_secret(setup.json()["otpauth_uri"]), 0)
+
+    def fail_commit(self) -> None:
+        raise RuntimeError("forced commit failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Session, "commit", fail_commit)
+        with TestClient(app, raise_server_exceptions=False) as failing_client:
+            response = failing_client.post(
+                "/api/iam/me/totp/confirm",
+                headers=bearer(token),
+                json={"code": otp_code},
+            )
+    assert response.status_code == 500
+
+    with get_session_factory()() as session:
+        user = session.get(User, seed.member_id)
+        assert user is not None and user.totp_enabled is False
+        active = session.scalar(
+            select(UserTotp).where(
+                UserTotp.user_id == seed.member_id,
+                UserTotp.deleted_at.is_(None),
+            )
+        )
+        assert active is None
+        old_row = session.get(UserTotp, old_id)
+        assert old_row is not None and old_row.last_used_step == old_step
