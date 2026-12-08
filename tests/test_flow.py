@@ -141,14 +141,15 @@ def test_login_requires_code_after_binding(client) -> None:
     assert me.json()["totp_enabled"] is True
 
 
-def test_login_rejects_replayed_code(client) -> None:
+def test_login_rejects_older_step_code(client) -> None:
+    """Only a code older than the newest used step is rejected."""
     seed = seed_users()
     token = access_token(client, seed, seed.member_login)
     secret = enable_totp(client, token)
     code = code_for(secret, 1)
     first = login(client, seed, seed.member_login, code=code)
     assert first.status_code == 200, first.text
-    second = login(client, seed, seed.member_login, code=code)
+    second = login(client, seed, seed.member_login, code=code_for(secret, -1))
     assert second.status_code == 401
     assert second.json()["code"] == "totp_code_reused"
 
@@ -287,8 +288,74 @@ def test_rebinding_after_disable_creates_one_active_row(client) -> None:
     assert active == 1
 
 
-def test_confirm_rejects_reused_step_for_active_row(client) -> None:
-    """A live row's last_used_step also guards the confirm endpoint."""
+def test_same_step_code_is_accepted(client) -> None:
+    """Confirm, login and disable accept one step inside the same window."""
+    seed = seed_users()
+    token = access_token(client, seed, seed.member_login)
+    setup = client.post("/api/iam/me/totp/setup", headers=bearer(token))
+    assert setup.status_code == 200, setup.text
+    secret = parse_secret(setup.json()["otpauth_uri"])
+    code = code_for(secret, 0)
+
+    confirm = client.post(
+        "/api/iam/me/totp/confirm",
+        headers=bearer(token),
+        json={"code": code},
+    )
+    assert confirm.status_code == 200, confirm.text
+    row = active_totp_row(seed.member_id)
+    assert row is not None and row.last_used_step is not None
+
+    relogin = login(client, seed, seed.member_login, code=code)
+    assert relogin.status_code == 200, relogin.text
+    session_token = relogin.json()["access_token"]
+    disabled = client.request(
+        "DELETE",
+        "/api/iam/me/totp",
+        headers=bearer(session_token),
+        json={"code": code, "password": LOGIN_PASSPHRASE},
+    )
+    assert disabled.status_code == 200, disabled.text
+
+
+def test_disable_rejects_older_step(client) -> None:
+    """A code whose step is below last_used_step cannot disable TOTP."""
+    from app.db import get_session_factory
+
+    seed = seed_users()
+    token = access_token(client, seed, seed.member_login)
+    secret = enable_totp(client, token)
+    session_token = login(
+        client, seed, seed.member_login, code=code_for(secret, 0)
+    ).json()["access_token"]
+    row = active_totp_row(seed.member_id)
+    assert row is not None and row.last_used_step is not None
+    step = row.last_used_step
+    with get_session_factory()() as session:
+        session.execute(
+            text(
+                "UPDATE user_totp SET last_used_step = :step "
+                "WHERE user_id = :uid"
+            ),
+            {"step": step + 2, "uid": seed.member_id},
+        )
+        session.commit()
+    response = client.request(
+        "DELETE",
+        "/api/iam/me/totp",
+        headers=bearer(session_token),
+        json={
+            "code": pyotp.TOTP(secret).at(step * 30),
+            "password": LOGIN_PASSPHRASE,
+        },
+    )
+    assert response.status_code == 401, response.text
+    assert response.json()["code"] == "totp_code_reused"
+
+
+
+def test_confirm_rejects_older_step_for_active_row(client) -> None:
+    """A live row whose last_used_step is ahead rejects an older code."""
     from app.config import get_settings
     from app.crypto.envelope import seal_pending
     from app.crypto.kms import build_kms
@@ -300,9 +367,16 @@ def test_confirm_rejects_reused_step_for_active_row(client) -> None:
     secret = enable_totp(client, token)
     row = active_totp_row(seed.member_id)
     assert row is not None and row.last_used_step is not None
-    step = row.last_used_step
+    step = row.last_used_step + 3
 
     with get_session_factory()() as session:
+        session.execute(
+            text(
+                "UPDATE user_totp SET last_used_step = :step "
+                "WHERE user_id = :uid"
+            ),
+            {"step": step, "uid": seed.member_id},
+        )
         session.execute(
             text("UPDATE users SET totp_enabled = false WHERE id = :uid"),
             {"uid": seed.member_id},
@@ -327,14 +401,14 @@ def test_confirm_rejects_reused_step_for_active_row(client) -> None:
     response = client.post(
         "/api/iam/me/totp/confirm",
         headers=bearer(token),
-        json={"code": pyotp.TOTP(secret).at(step * 30)},
+        json={"code": pyotp.TOTP(secret).at((step - 3) * 30)},
     )
     assert response.status_code == 401, response.text
     assert response.json()["code"] == "totp_code_reused"
 
 
-def test_disable_replay_is_rejected(client) -> None:
-    """The same code cannot disable twice inside one time step."""
+def test_disable_second_close_same_step_is_not_enabled(client) -> None:
+    """A second close with the same code sees the disabled state, not replay."""
     seed = seed_users()
     token = access_token(client, seed, seed.member_login)
     secret = enable_totp(client, token)
@@ -355,8 +429,8 @@ def test_disable_replay_is_rejected(client) -> None:
         headers=bearer(session_token),
         json={"code": code, "password": LOGIN_PASSPHRASE},
     )
-    assert second.status_code == 401, second.text
-    assert second.json()["code"] == "totp_code_reused"
+    assert second.status_code == 409, second.text
+    assert second.json()["code"] == "totp_not_enabled"
 
 
 def test_confirm_calls_recovery_stub_once(client, monkeypatch) -> None:

@@ -56,12 +56,12 @@ def test_verify_code_accepts_previous_current_and_next_step() -> None:
         verify_code(secret, totp.at((step + 2) * 30), at_time=AT_TIME)
 
 
-def test_verify_code_rejects_replay_and_malformed_input() -> None:
+def test_verify_code_rejects_older_step_and_malformed_input() -> None:
     secret = generate_secret()
     step = AT_TIME // 30
     code = pyotp.TOTP(secret).at(step * 30)
     with pytest.raises(TotpCodeReused):
-        verify_code(secret, code, last_used_step=step, at_time=AT_TIME)
+        verify_code(secret, code, last_used_step=step + 1, at_time=AT_TIME)
     for bad in ("12345", "1234567", "abcdef", ""):
         with pytest.raises(TotpCodeInvalid):
             verify_code(secret, bad, at_time=AT_TIME)

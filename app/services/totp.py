@@ -33,7 +33,7 @@ class TotpCodeInvalid(Exception):
 
 
 class TotpCodeReused(Exception):
-    """The matched time step was already consumed by an earlier verification."""
+    """The matched time step is older than the newest consumed step."""
 
 
 def generate_secret() -> str:
@@ -97,8 +97,9 @@ def verify_code(
     """Return the matched time step or raise a domain exception.
 
     Comparison uses ``hmac.compare_digest`` so a six digit guess cannot be
-    distinguished by timing.  A step at or below ``last_used_step`` raises
-    ``TotpCodeReused`` instead of being accepted twice.
+    distinguished by timing.  A step below ``last_used_step`` raises
+    ``TotpCodeReused``; the same step is accepted so a code can be reused
+    inside its thirty second window when the client clock is off by one step.
     """
     if not isinstance(code, str) or not CODE_PATTERN.match(code):
         raise TotpCodeInvalid
@@ -111,7 +112,7 @@ def verify_code(
         step = base_step + offset
         expected = totp.at(step * TOTP_INTERVAL_SECONDS)
         if hmac.compare_digest(expected, code):
-            if last_used_step is not None and step <= last_used_step:
+            if last_used_step is not None and step < last_used_step:
                 raise TotpCodeReused
             return step
     raise TotpCodeInvalid

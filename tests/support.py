@@ -106,7 +106,7 @@ def enable_totp(client, token: str) -> str:
     confirm = client.post(
         "/api/iam/me/totp/confirm",
         headers=bearer(token),
-        json={"code": code_for(secret, -1)},
+        json={"code": code_for(secret, 0)},
     )
     assert confirm.status_code == 200, confirm.text
     return secret
