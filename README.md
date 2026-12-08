@@ -107,10 +107,20 @@ issuer 单独作为查询参数。
 
 `DELETE /api/iam/me/totp`（必须是 session 作用域）
 
+凭据既可在 JSON body，也可在请求头；字段缺失时逐字段回落：
+
 ```json
 {"code": "123456", "password": "..."}
 ```
 
+```
+X-TOTP-Code: 123456
+X-Password: <login password>
+```
+
+- 需求只要求“同时提交当前 TOTP 码与登录密码”，未限定传输位置；部分代理会丢弃
+  DELETE body，因此提供大小写不敏感的 header 备用通道。body 优先，字段缺失时取 header。
+- 同一字段在 body 与 header 同时出现且值不同：401 `invalid_credentials`；两边都没有：422 `validation_error`。
 - 策略角色：403 `totp_required_role`（先于任何凭据校验）。
 - 未启用：409 `totp_not_enabled`；口令错误：401 `invalid_password`；码错误：401 `invalid_totp_code`。
 - 成功：软删除 `user_totp`、保留两段密文供审计、`users.totp_enabled=false`，返回 `disabled_at`。
@@ -130,7 +140,7 @@ issuer 单独作为查询参数。
 | `DATABASE_URL` | 是 | `postgresql+psycopg://...` |
 | `REDIS_URL` | 是 | `redis://...`，建议独立库 |
 | `JWT_SECRET` | 是 | 至少 32 字符 |
-| `APP_KMS_MASTER_KEY_B64` | 是 | 32 字节 KEK 的 base64 |
+| `APP_KMS_MASTER_KEY_B64` | 是 | 32 字节高熵 KEK 的 base64；本地桩拒绝全零、单字节重复或不同字节少于 16 种的值 |
 | `APP_KMS_BACKEND` | 是 | 本仓库提供 `local-stub` |
 | `APP_KMS_KEY_VERSION` | 是 | 写入 `user_totp.key_version` |
 | `APP_TOTP_REQUIRED_ROLES` | 是 | 逗号分隔，默认三个策略角色 |
@@ -142,8 +152,10 @@ issuer 单独作为查询参数。
 
 ```bash
 python -c "import secrets; print(secrets.token_urlsafe(48))"
-python -c "import secrets,base64; print(base64.b64encode(secrets.token_bytes(32)).decode())"
+python -c "import os,base64;print(base64.b64encode(os.urandom(32)).decode())"
 ```
+
+KEK 不合法时启动直接报配置错误，错误消息带上述生成命令。
 
 ## 6. 本地运行
 
@@ -182,7 +194,7 @@ export TEST_REDIS_URL="redis://127.0.0.1:6379/5"
 python -m pytest -v
 ```
 
-当前结果：53 passed。证据见 `docs/evidence/pytest-run.txt` 与 `docs/evidence/pytest-junit.xml`。
+当前结果：62 passed。证据见 `docs/evidence/pytest-run.txt` 与 `docs/evidence/pytest-junit.xml`。
 四条验收标准的对应测试：
 
 | 验收 | 测试 |
@@ -200,6 +212,10 @@ python -m pytest -v
 - `tests/test_flow.py::test_login_after_disable_is_single_factor`
 - `tests/test_flow.py::test_disable_with_inactive_envelope_returns_not_enabled`
 - `tests/test_flow.py::test_disable_retains_ciphertext_for_audit`
+- `tests/test_flow.py::test_disable_with_headers_only_succeeds`
+- `tests/test_flow.py::test_disable_conflicting_body_and_header_is_rejected`
+- `tests/test_crypto.py::test_local_kms_rejects_low_entropy_or_short_kek`
+- `tests/test_crypto.py::test_settings_rejects_low_entropy_master_key`
 
 ## 8. KMS 对接点
 
@@ -209,7 +225,8 @@ python -m pytest -v
 - `unwrap_data_key(wrapped, key_version) -> bytes`：按版本解包 DEK。
 
 `LocalKmsStub` 用 `APP_KMS_MASTER_KEY_B64` 作为 KEK、AES-256-GCM 包装 DEK，只用于开发和本工单交付。
-接入云 KMS 时：
+KEK 必须解码为恰好 32 字节且至少含 16 种不同字节值；全零、单字节重复和明显低熵值在构造时
+即被拒绝，不会静默回退。接入云 KMS 后该环境变量不再使用。接入云 KMS 时：
 
 1. 新增一个实现 `KmsClient` 的适配器，`generate_data_key` 调用云 KMS 的 GenerateDataKey，
    把返回的明文 DEK 与密文 DEK 填入 `DataKey`；
@@ -229,7 +246,8 @@ confirm 已先提交 TOTP 绑定，再调用本边界；边界抛异常时只记
 
 ## 10. 已知边界
 
-- `LocalKmsStub` 是本地桩，KEK 来自环境变量、密文在库，生产必须替换为云 KMS 或 HSM。
+- `LocalKmsStub` 是本地桩，KEK 来自环境变量、密文在库，生产必须替换为云 KMS 或 HSM；
+  本地桩只接受 32 字节高熵 KEK，替换云 KMS 后 `APP_KMS_MASTER_KEY_B64` 不再使用。
 - pending 记录已信封加密（AAD `totp-pending:{user_id}:{key_version}`），Redis 中没有 Base32 明文；
   攻破 Redis 仍需 KMS KEK 才能解密。
 - Python 无法确定性清零字符串内存；本实现仅在用完后 `del` 引用、不写日志、不落库，

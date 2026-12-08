@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 from datetime import datetime, timezone
 
 import redis
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Body, Depends, Header
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -24,6 +25,8 @@ from app.crypto.kms import KmsClient
 from app.db import get_db
 from app.dependencies import AuthContext, get_auth_context, get_kms, require_session
 from app.errors import (
+    conflicting_disable_credentials,
+    disable_credentials_required,
     invalid_password,
     invalid_totp_code,
     totp_already_enabled,
@@ -53,6 +56,39 @@ from app.services.totp import (
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/iam", tags=["totp"])
+
+
+def _same_value(left: str, right: str) -> bool:
+    return hmac.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
+
+
+def _resolve_disable_credentials(
+    payload: TotpDisableRequest | None,
+    header_code: str | None,
+    header_password: str | None,
+) -> tuple[str, str]:
+    """Resolve a DELETE credential from JSON body and header channels.
+
+    Each field falls back independently, so a client may put both values in
+    the body, both in headers, or split them.  Supplying a field in both
+    places with different values is rejected rather than silently picking
+    one; body values win only when the two channels agree.
+    """
+    body_code = (payload.code if payload else None) or None
+    body_password = (payload.password if payload else None) or None
+    if body_code and header_code and not _same_value(body_code, header_code):
+        raise conflicting_disable_credentials()
+    if (
+        body_password
+        and header_password
+        and not _same_value(body_password, header_password)
+    ):
+        raise conflicting_disable_credentials()
+    otp_code = body_code or header_code
+    login_secret = body_password or header_password
+    if not otp_code or not login_secret:
+        raise disable_credentials_required()
+    return otp_code, login_secret
 
 
 @router.post("/me/totp/setup", response_model=TotpSetupResponse)
@@ -213,7 +249,9 @@ def confirm_totp(
 
 @router.delete("/me/totp", response_model=TotpDisableResponse)
 def disable_totp(
-    payload: TotpDisableRequest,
+    payload: TotpDisableRequest | None = Body(default=None),
+    x_totp_code: str | None = Header(default=None, alias="X-TOTP-Code"),
+    x_password: str | None = Header(default=None, alias="X-Password"),
     context: AuthContext = Depends(require_session),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
@@ -222,6 +260,12 @@ def disable_totp(
 ) -> TotpDisableResponse:
     """Disable TOTP only with both the current code and the login password.
 
+    The requirement does not mandate where those two values travel.  The
+    endpoint therefore accepts a JSON body ``{"code", "password"}`` and,
+    because some proxies drop DELETE bodies, the case-insensitive headers
+    ``X-TOTP-Code`` and ``X-Password`` as a fallback; a field missing from
+    the body is taken from its header.  Supplying a field in both places
+    with different values is rejected with HTTP 401 ``invalid_credentials``.
     Policy roles are checked first: they always receive HTTP 403 regardless
     of the credentials they present. On success the row is soft deleted and
     ``users.totp_enabled`` is cleared; the ciphertext is retained for audit
@@ -230,6 +274,9 @@ def disable_totp(
     user = context.user
     if settings.is_totp_required_for(list(user.roles or [])):
         raise totp_required_role()
+    otp_code, login_secret = _resolve_disable_credentials(
+        payload, x_totp_code, x_password
+    )
     record = db.scalar(
         select(UserTotp).where(
             UserTotp.user_id == user.id,
@@ -243,7 +290,7 @@ def disable_totp(
         or not record.data_key_ciphertext.strip()
     ):
         raise totp_not_enabled()
-    if not verify_password(payload.password, user.password_hash):
+    if not verify_password(login_secret, user.password_hash):
         raise invalid_password()
     try:
         secret = open_secret(
@@ -265,7 +312,7 @@ def disable_totp(
     try:
         step = verify_code(
             secret,
-            payload.code,
+            otp_code,
             window=settings.totp_verify_window,
         )
     except TotpCodeInvalid:

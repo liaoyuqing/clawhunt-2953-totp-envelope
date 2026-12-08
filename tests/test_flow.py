@@ -380,6 +380,53 @@ def test_disable_retains_ciphertext_for_audit(client) -> None:
     assert row.key_version == "local-kek-v1"
 
 
+def test_disable_with_headers_only_succeeds(client) -> None:
+    """A DELETE whose body was dropped can carry both values in headers."""
+    seed = seed_users()
+    token = access_token(client, seed, seed.member_login)
+    secret = enable_totp(client, token)
+    session_token = login(
+        client, seed, seed.member_login, code=code_for(secret, 1)
+    ).json()["access_token"]
+    response = client.request(
+        "DELETE",
+        "/api/iam/me/totp",
+        headers={
+            **bearer(session_token),
+            "x-totp-code": code_for(secret, 1),
+            "x-password": LOGIN_PASSPHRASE,
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["totp_enabled"] is False
+    row = active_totp_row(seed.member_id)
+    assert row is not None and row.deleted_at is not None
+
+
+def test_disable_conflicting_body_and_header_is_rejected(client) -> None:
+    """A field supplied twice with different values is an explicit 401."""
+    seed = seed_users()
+    token = access_token(client, seed, seed.member_login)
+    secret = enable_totp(client, token)
+    session_token = login(
+        client, seed, seed.member_login, code=code_for(secret, 1)
+    ).json()["access_token"]
+    response = client.request(
+        "DELETE",
+        "/api/iam/me/totp",
+        headers={
+            **bearer(session_token),
+            "X-TOTP-Code": code_for(secret, 1),
+            "X-Password": str(WRONG_PASSPHRASE),
+        },
+        json={"code": code_for(secret, 1), "password": LOGIN_PASSPHRASE},
+    )
+    assert response.status_code == 401, response.text
+    assert response.json()["code"] == "invalid_credentials"
+    row = active_totp_row(seed.member_id)
+    assert row is not None and row.deleted_at is None
+
+
 def test_recovery_code_failure_does_not_break_binding(client, monkeypatch) -> None:
     """A failing recovery-code stub must not roll back a successful binding."""
     seed = seed_users()

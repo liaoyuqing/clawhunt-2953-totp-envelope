@@ -21,6 +21,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from app.config import Settings
+from app.crypto.kek import KEK_GENERATION_COMMAND, KekError, validate_kek_bytes
 
 
 class KmsError(Exception):
@@ -51,17 +52,21 @@ class KmsClient(Protocol):
 class LocalKmsStub:
     """Local AES-256-GCM key wrapping used for development and this delivery.
 
-    The KEK comes from the environment and is never persisted.  Each call to
-    ``generate_data_key`` creates a new random 256-bit data key so that every
-    secret has its own envelope.
+    The KEK comes from the environment and is never persisted.  It must be
+    exactly 32 bytes with at least 16 distinct byte values; all-zero,
+    repeated-byte and other obvious low-entropy values are rejected before
+    any ciphertext is produced.  Each call to ``generate_data_key`` creates a
+    new random 256-bit data key so that every secret has its own envelope.
 
     """
 
     backend = "local-stub"
 
     def __init__(self, master_key: bytes, key_version: str) -> None:
-        if len(master_key) != 32:
-            raise KmsError("the local KEK must be 32 bytes")
+        try:
+            validate_kek_bytes(master_key)
+        except KekError as exc:
+            raise KmsError(str(exc)) from exc
         self._kek = AESGCM(master_key)
         self.key_version = key_version
 
@@ -113,5 +118,8 @@ def build_kms(settings: Settings) -> KmsClient:
     try:
         master_key = base64.b64decode(settings.kms_master_key_b64, validate=True)
     except Exception as exc:  # noqa: BLE001
-        raise KmsError("APP_KMS_MASTER_KEY_B64 is not valid base64") from exc
+        raise KmsError(
+            "APP_KMS_MASTER_KEY_B64 is not valid base64; generate a "
+            f"replacement with {KEK_GENERATION_COMMAND}"
+        ) from exc
     return LocalKmsStub(master_key, settings.kms_key_version)

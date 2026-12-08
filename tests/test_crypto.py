@@ -27,6 +27,7 @@ from app.services.totp import (
 )
 
 AT_TIME = 1_700_000_000
+TEST_KEK = bytes(range(32))
 
 
 def test_generate_secret_is_160_bits_of_base32() -> None:
@@ -67,7 +68,7 @@ def test_verify_code_rejects_replay_and_malformed_input() -> None:
 
 
 def test_envelope_roundtrip_and_aad_binding() -> None:
-    kms = LocalKmsStub(b"k" * 32, "local-kek-v1")
+    kms = LocalKmsStub(TEST_KEK, "local-kek-v1")
     user_id = uuid.uuid4()
     sealed = seal_secret("JBSWY3DPEHPK3PXP", user_id, kms)
     assert sealed.key_version == "local-kek-v1"
@@ -80,7 +81,7 @@ def test_envelope_roundtrip_and_aad_binding() -> None:
 
 
 def test_envelope_rejects_tampering_and_unknown_key_version() -> None:
-    kms = LocalKmsStub(b"k" * 32, "local-kek-v1")
+    kms = LocalKmsStub(TEST_KEK, "local-kek-v1")
     user_id = uuid.uuid4()
     sealed = seal_secret("JBSWY3DPEHPK3PXP", user_id, kms)
     raw = bytearray(base64.b64decode(sealed.secret_ciphertext))
@@ -102,7 +103,7 @@ def test_envelope_rejects_tampering_and_unknown_key_version() -> None:
 
 
 def test_each_seal_uses_a_fresh_data_key() -> None:
-    kms = LocalKmsStub(b"k" * 32, "local-kek-v1")
+    kms = LocalKmsStub(TEST_KEK, "local-kek-v1")
     user_id = uuid.uuid4()
     first = seal_secret("JBSWY3DPEHPK3PXP", user_id, kms)
     second = seal_secret("JBSWY3DPEHPK3PXP", user_id, kms)
@@ -111,7 +112,7 @@ def test_each_seal_uses_a_fresh_data_key() -> None:
 
 
 def test_local_kms_rejects_unknown_version_and_bad_payload() -> None:
-    kms = LocalKmsStub(b"k" * 32, "local-kek-v1")
+    kms = LocalKmsStub(TEST_KEK, "local-kek-v1")
     with pytest.raises(KmsError):
         kms.unwrap_data_key(kms.generate_data_key().wrapped, "local-kek-v2")
     with pytest.raises(KmsError):
@@ -123,7 +124,7 @@ def test_build_kms_rejects_unknown_backend_and_short_key() -> None:
         database_url="postgresql+psycopg://user:pass@localhost/db",
         redis_url="redis://localhost:6379/0",
         jwt_secret="x" * 32,
-        kms_master_key_b64=base64.b64encode(b"k" * 32).decode("ascii"),
+        kms_master_key_b64=base64.b64encode(TEST_KEK).decode("ascii"),
     )
     with pytest.raises(KmsError):
         build_kms(Settings(**base, kms_backend="cloud-kms"))
@@ -138,7 +139,7 @@ def test_settings_policy_parsing() -> None:
         database_url="postgresql+psycopg://user:pass@localhost/db",
         redis_url="redis://localhost:6379/0",
         jwt_secret="x" * 32,
-        kms_master_key_b64=base64.b64encode(b"k" * 32).decode("ascii"),
+        kms_master_key_b64=base64.b64encode(TEST_KEK).decode("ascii"),
         totp_required_roles="sys_admin, executive ,ops_supervisor",
         totp_pending_ttl_seconds=600,
     )
@@ -158,10 +159,36 @@ def test_settings_rejects_invalid_master_key() -> None:
             jwt_secret="x" * 32,
             kms_master_key_b64="not-valid-base64",
         )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [b"\x00" * 32, b"A" * 32, b"short"],
+    ids=["all-zero", "repeated-byte", "wrong-length"],
+)
+def test_local_kms_rejects_low_entropy_or_short_kek(raw: bytes) -> None:
+    with pytest.raises(KmsError) as excinfo:
+        LocalKmsStub(raw, "local-kek-v1")
+    assert "urandom(32)" in str(excinfo.value)
+
+
+def test_local_kms_accepts_high_entropy_kek() -> None:
+    kms = LocalKmsStub(TEST_KEK, "local-kek-v1")
+    key = kms.generate_data_key()
+    assert len(key.plaintext) == 32
+    assert kms.unwrap_data_key(key.wrapped, key.key_version) == key.plaintext
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [b"\x00" * 32, b"A" * 32, b"short"],
+    ids=["all-zero", "repeated-byte", "wrong-length"],
+)
+def test_settings_rejects_low_entropy_master_key(raw: bytes) -> None:
     with pytest.raises(ValidationError):
         Settings(
             database_url="postgresql+psycopg://user:pass@localhost/db",
             redis_url="redis://localhost:6379/0",
             jwt_secret="x" * 32,
-            kms_master_key_b64=base64.b64encode(b"short").decode("ascii"),
+            kms_master_key_b64=base64.b64encode(raw).decode("ascii"),
         )

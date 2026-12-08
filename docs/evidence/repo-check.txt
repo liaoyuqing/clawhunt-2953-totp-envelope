@@ -2,15 +2,15 @@
 
 Runtime used for the recorded evidence: CPython 3.11.9 on Windows.
 
-- `python -m pytest -v`: 53 passed, 0 failed.
+- `python -m pytest -v`: 62 passed, 0 failed.
 - `python -m alembic current`: 20261208_0001 (head).
-- repo-queue `scan --source`: ok=true, upload_count=45, blocked_files=[], blocked_content=[].
+- repo-queue `scan --source`: ok=true, upload_count=46, blocked_files=[], blocked_content=[].
 - Content grep for `cph_`, `ghp_`, `gho_`, `ghu_`, `github_pat_`, private-key headers, the
   evidence database host and its password fragment: no matches.
 - The only password-shaped values in the tree are the fictional test fixture
   (`tests/support.py`) and the local compose variable name; no production credential exists.
 
-## Tracked files (44 listed below; this file makes 45)
+## Tracked files (45 listed below; this file makes 46)
 
 ```text
 .env.example
@@ -28,6 +28,7 @@ app/cli.py
 app/config.py
 app/crypto/__init__.py
 app/crypto/envelope.py
+app/crypto/kek.py
 app/crypto/kms.py
 app/db.py
 app/dependencies.py

@@ -74,6 +74,22 @@ def totp_not_enabled() -> AppError:
     return AppError(409, "totp_not_enabled", "TOTP is not enabled for this account.")
 
 
+def disable_credentials_required() -> AppError:
+    return AppError(
+        422,
+        "validation_error",
+        "Both the current TOTP code and the login password are required.",
+    )
+
+
+def conflicting_disable_credentials() -> AppError:
+    return AppError(
+        401,
+        "invalid_credentials",
+        "Body and header credentials disagree.",
+    )
+
+
 def totp_state_inconsistent() -> AppError:
     return AppError(
         409,

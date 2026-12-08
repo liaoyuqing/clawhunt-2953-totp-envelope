@@ -64,8 +64,8 @@ class TotpConfirmResponse(BaseModel):
 
 
 class TotpDisableRequest(BaseModel):
-    code: str = Field(pattern=r"^\d{6}$")
-    password: str = Field(min_length=1, max_length=256)
+    code: str | None = Field(default=None, pattern=r"^\d{6}$")
+    password: str | None = Field(default=None, min_length=1, max_length=256)
 
 
 class TotpDisableResponse(BaseModel):

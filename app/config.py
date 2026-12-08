@@ -13,6 +13,8 @@ from functools import lru_cache
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.crypto.kek import KEK_GENERATION_COMMAND, validate_kek_bytes
+
 
 class Settings(BaseSettings):
     """Environment-backed settings.
@@ -91,12 +93,10 @@ class Settings(BaseSettings):
             raw = base64.b64decode(value, validate=True)
         except Exception as exc:  # noqa: BLE001 - translated to a config error
             raise ValueError(
-                "APP_KMS_MASTER_KEY_B64 must be valid base64"
+                "APP_KMS_MASTER_KEY_B64 must be valid base64; generate a "
+                f"replacement with {KEK_GENERATION_COMMAND}"
             ) from exc
-        if len(raw) != 32:
-            raise ValueError(
-                "APP_KMS_MASTER_KEY_B64 must decode to exactly 32 bytes"
-            )
+        validate_kek_bytes(raw)
         return value
 
     @property
