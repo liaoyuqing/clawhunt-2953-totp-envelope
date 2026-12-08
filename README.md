@@ -176,7 +176,7 @@ pwsh ./scripts/verify-unit.ps1       # Windows PowerShell 可直接 & ./scripts/
 bash scripts/verify-unit.sh          # Linux / macOS
 ```
 
-期望输出 `33 passed`。该子集覆盖 KEK 校验、信封 seal/open 与 AAD、pending/生产域隔离、
+期望输出 `36 passed`。该子集覆盖 KEK 校验、信封 seal/open 与 AAD、pending/生产域隔离、
 TOTP 步进与 ±1 窗口、错误码映射和配置解析。全量 `113` 项另需 PostgreSQL 16/Redis，
 由下一节的一键脚本执行；首次拉镜像需要联网，镜像缓存后测试阶段不再访问网络。
 
