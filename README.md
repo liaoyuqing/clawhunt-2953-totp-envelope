@@ -42,7 +42,7 @@ app/
   main.py              FastAPI 应用与错误处理
   cli.py               建机构、建账号的运维命令
 alembic/versions/20261208_0001_create_iam_totp.py
-tests/                 53 条自动化测试
+tests/                 65 条自动化测试
 docs/evidence/         实跑证据
 ```
 
@@ -56,8 +56,9 @@ docs/evidence/         实跑证据
 3. **信封加密**：每条 `user_totp` 使用独立的 256 位 DEK；`secret_ciphertext` 为 AES-256-GCM 密文，
    AAD 绑定 `user_totp:{user_id}:{key_version}`；`data_key_ciphertext` 为 KEK 包装后的 DEK，
    `key_version` 单独成列，支持后续轮换时按版本解旧数据。
-4. **重放保护**：登录校验使用 `last_used_step`，同一时间步的码不能二次登录；
-   关闭流程要求同时提供登录密码，因此允许使用刚用于登录的当前码，成功后同样推进 `last_used_step`。
+4. **重放保护**：登录、confirm、disable 三处都按 RFC 6238 的步进值校验，
+   同一 30 秒窗口内同一个码不能二次使用；成功后把该步进写入或推进 `last_used_step`。
+   代价是刚绑定或刚登录后，若要在同一窗口内关闭，需要等到下一个窗口再提交新码。
 5. **错误契约**：所有可预期失败返回 `{"code": "...", "message": "..."}`；不回显提交的密码或动态码。
 6. **密钥来源**：数据库、Redis、JWT、KMS 主密钥全部来自环境变量，仓库内没有任何真实凭据。
 
@@ -101,7 +102,8 @@ issuer 单独作为查询参数。
 ```
 
 成功返回 `totp_enabled`、`confirmed_at`、`key_version`、`last_used_step` 和恢复码元信息。
-待绑定密钥不存在或已过期：400 `totp_setup_expired`；码错误：401 `invalid_totp_code`。
+待绑定密钥不存在或已过期：400 `totp_setup_expired`；码错误：401 `invalid_totp_code`；
+该步进已被使用：401 `totp_code_reused`；已有活跃绑定：409 `totp_already_enabled`。
 
 ### 4.4 关闭 TOTP
 
@@ -122,7 +124,8 @@ X-Password: <login password>
   DELETE body，因此提供大小写不敏感的 header 备用通道。body 优先，字段缺失时取 header。
 - 同一字段在 body 与 header 同时出现且值不同：401 `invalid_credentials`；两边都没有：422 `validation_error`。
 - 策略角色：403 `totp_required_role`（先于任何凭据校验）。
-- 未启用：409 `totp_not_enabled`；口令错误：401 `invalid_password`；码错误：401 `invalid_totp_code`。
+- 未启用：409 `totp_not_enabled`；口令错误：401 `invalid_password`；码错误：401 `invalid_totp_code`；
+  步进已被使用：401 `totp_code_reused`。
 - 成功：软删除 `user_totp`、保留两段密文供审计、`users.totp_enabled=false`，返回 `disabled_at`。
   关闭保留密文而非物理清除；软删除行不参与校验，如需物理清除可加定期清理任务。
 
@@ -194,7 +197,7 @@ export TEST_REDIS_URL="redis://127.0.0.1:6379/5"
 python -m pytest -v
 ```
 
-当前结果：62 passed。证据见 `docs/evidence/pytest-run.txt` 与 `docs/evidence/pytest-junit.xml`。
+当前结果：65 passed。证据见 `docs/evidence/pytest-run.txt` 与 `docs/evidence/pytest-junit.xml`。
 四条验收标准的对应测试：
 
 | 验收 | 测试 |
@@ -214,6 +217,9 @@ python -m pytest -v
 - `tests/test_flow.py::test_disable_retains_ciphertext_for_audit`
 - `tests/test_flow.py::test_disable_with_headers_only_succeeds`
 - `tests/test_flow.py::test_disable_conflicting_body_and_header_is_rejected`
+- `tests/test_flow.py::test_confirm_rejects_reused_step_for_active_row`
+- `tests/test_flow.py::test_disable_replay_is_rejected`
+- `tests/test_flow.py::test_confirm_calls_recovery_stub_once`
 - `tests/test_crypto.py::test_local_kms_rejects_low_entropy_or_short_kek`
 - `tests/test_crypto.py::test_settings_rejects_low_entropy_master_key`
 
@@ -256,5 +262,7 @@ confirm 已先提交 TOTP 绑定，再调用本边界；边界抛异常时只记
 - 登录限流、审计日志落库、邮件通知不在本工单范围。
 - 依赖服务器与客户端时钟同步；`APP_TOTP_VERIFY_WINDOW=1` 允许前后各 30 秒偏差。
 - 关闭流程需要同时持有登录密码与当前动态码；策略角色不因任何凭据而放行。
+- 登录、confirm、disable 共享步进防重放；同一窗口内同一码只能成功一次，刚绑定后同窗口关闭需等下一窗口。
 - 关闭后保留 `secret_ciphertext`/`data_key_ciphertext` 与 `key_version`，仅以 `deleted_at` 标记失效；
-  解密入口先判 `totp_enabled` 与 `deleted_at IS NULL`，空载荷在信封层被拒绝（`inactive seal`）。
+  登录只读取 active 行，关闭为识别重放会读取最新一行（含软删）并在验码后判启用状态，
+  空载荷在信封层被拒绝（`inactive seal`）。

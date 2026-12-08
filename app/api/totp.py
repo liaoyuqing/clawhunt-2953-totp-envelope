@@ -30,6 +30,7 @@ from app.errors import (
     invalid_password,
     invalid_totp_code,
     totp_already_enabled,
+    totp_code_reused,
     totp_not_enabled,
     totp_required_role,
     totp_setup_expired,
@@ -48,6 +49,7 @@ from app.security import verify_password
 from app.services.recovery import issue_recovery_codes
 from app.services.totp import (
     TotpCodeInvalid,
+    TotpCodeReused,
     generate_secret,
     provisioning_uri,
     render_qr_png_base64,
@@ -189,14 +191,27 @@ def confirm_totp(
         redis_client.delete(pending_key(user.id))
         logger.warning("totp.confirm.pending_payload_invalid user_id=%s", user.id)
         raise totp_setup_expired() from exc
+    existing = db.scalar(
+        select(UserTotp).where(
+            UserTotp.user_id == user.id,
+            UserTotp.deleted_at.is_(None),
+        )
+    )
     try:
         step = verify_code(
             secret_value,
             payload.code,
+            last_used_step=(
+                existing.last_used_step if existing is not None else None
+            ),
             window=settings.totp_verify_window,
         )
     except TotpCodeInvalid:
         raise invalid_totp_code()
+    except TotpCodeReused:
+        raise totp_code_reused()
+    if existing is not None:
+        raise totp_already_enabled()
     sealed = seal_secret(secret_value, user.id, kms)
     del secret_value
     now = datetime.now(timezone.utc)
@@ -278,14 +293,13 @@ def disable_totp(
         payload, x_totp_code, x_password
     )
     record = db.scalar(
-        select(UserTotp).where(
-            UserTotp.user_id == user.id,
-            UserTotp.deleted_at.is_(None),
-        )
+        select(UserTotp)
+        .where(UserTotp.user_id == user.id)
+        .order_by(UserTotp.created_at.desc())
+        .limit(1)
     )
     if (
         record is None
-        or not user.totp_enabled
         or not record.secret_ciphertext.strip()
         or not record.data_key_ciphertext.strip()
     ):
@@ -305,19 +319,20 @@ def disable_totp(
     except EnvelopeError:
         logger.error("totp.disable.envelope_unreadable user_id=%s", user.id)
         raise totp_not_enabled()
-    # Disabling already requires the login password. The code is checked
-    # without the replay guard so a code that was just used to log in still
-    # works inside the same thirty second step; replaying it for a second
-    # login is still rejected by the login endpoint.
     try:
         step = verify_code(
             secret,
             otp_code,
+            last_used_step=record.last_used_step,
             window=settings.totp_verify_window,
         )
     except TotpCodeInvalid:
         raise invalid_totp_code()
+    except TotpCodeReused:
+        raise totp_code_reused()
     del secret
+    if record.deleted_at is not None or not user.totp_enabled:
+        raise totp_not_enabled()
     now = datetime.now(timezone.utc)
     record.last_used_step = max(record.last_used_step or 0, step)
     record.deleted_at = now
