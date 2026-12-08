@@ -64,6 +64,13 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("APP_TOTP_VERIFY_WINDOW", "TOTP_VERIFY_WINDOW"),
     )
 
+    allow_header_credentials: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "APP_TOTP_ALLOW_HEADER_CREDENTIALS", "TOTP_ALLOW_HEADER_CREDENTIALS"
+        ),
+    )
+
     kms_backend: str = Field(
         default="local-stub",
         validation_alias=AliasChoices("APP_KMS_BACKEND", "KMS_BACKEND"),

@@ -2,15 +2,15 @@
 
 Runtime used for the recorded evidence: CPython 3.11.9 on Windows.
 
-- `python -m pytest -v`: 67 passed, 0 failed.
+- `python -m pytest -v`: 68 passed, 0 failed.
 - `python -m alembic current`: 20261208_0001 (head).
-- repo-queue `scan --source`: ok=true, upload_count=46, blocked_files=[], blocked_content=[].
+- repo-queue `scan --source`: ok=true, upload_count=49, blocked_files=[], blocked_content=[].
 - Content grep for `cph_`, `ghp_`, `gho_`, `ghu_`, `github_pat_`, private-key headers, the
   evidence database host and its password fragment: no matches.
 - The only password-shaped values in the tree are the fictional test fixture
   (`tests/support.py`) and the local compose variable name; no production credential exists.
 
-## Tracked files (45 listed below; this file makes 46)
+## Tracked files (48 listed below; this file makes 49)
 
 ```text
 .env.example
@@ -42,6 +42,7 @@ app/services/__init__.py
 app/services/recovery.py
 app/services/totp.py
 compose.yaml
+compose.test.yaml
 docs/evidence/README.md
 docs/evidence/alembic-current.txt
 docs/evidence/pytest-junit.xml
@@ -50,6 +51,8 @@ docs/evidence/schema.txt
 pyproject.toml
 requirements-dev.txt
 requirements.txt
+scripts/verify.ps1
+scripts/verify.sh
 tests/__init__.py
 tests/conftest.py
 tests/support.py

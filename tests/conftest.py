@@ -84,3 +84,17 @@ def client() -> Iterator["object"]:
 
     with TestClient(app) as test_client:
         yield test_client
+
+
+@pytest.fixture()
+def allow_header_credentials():
+    """Opt in to the header credential channel for one test only."""
+    from app.config import get_settings
+    from app.main import app
+
+    settings = get_settings().model_copy(update={"allow_header_credentials": True})
+    app.dependency_overrides[get_settings] = lambda: settings
+    try:
+        yield settings
+    finally:
+        app.dependency_overrides.pop(get_settings, None)

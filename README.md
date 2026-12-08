@@ -109,7 +109,8 @@ issuer 单独作为查询参数。
 
 `DELETE /api/iam/me/totp`（必须是 session 作用域）
 
-凭据既可在 JSON body，也可在请求头；字段缺失时逐字段回落：
+默认只接受 JSON body；请求头通道默认关闭，只有设置
+`APP_TOTP_ALLOW_HEADER_CREDENTIALS=true` 时才读取下列请求头：
 
 ```json
 {"code": "123456", "password": "..."}
@@ -121,7 +122,10 @@ X-Password: <login password>
 ```
 
 - 需求只要求“同时提交当前 TOTP 码与登录密码”，未限定传输位置；部分代理会丢弃
-  DELETE body，因此提供大小写不敏感的 header 备用通道。body 优先，字段缺失时取 header。
+  DELETE body，因此提供大小写不敏感的 header 备用通道，但默认关闭。开启后 body
+  优先，字段缺失时取 header；字段在两边同时出现且值相同则取 body。
+- 只有部署在可信代理之后、且代理不记录请求头时才应开启；请求头可能进入代理或
+  网关的访问日志，默认关闭可避免口令与动态码被旁路记录。
 - 同一字段在 body 与 header 同时出现且值不同：401 `invalid_credentials`；两边都没有：422 `validation_error`。
 - 策略角色：403 `totp_required_role`（先于任何凭据校验）。
 - 未启用：409 `totp_not_enabled`；口令错误：401 `invalid_password`；码错误：401 `invalid_totp_code`；
@@ -149,6 +153,7 @@ X-Password: <login password>
 | `APP_TOTP_REQUIRED_ROLES` | 是 | 逗号分隔，默认三个策略角色 |
 | `APP_TOTP_PENDING_TTL_SECONDS` | 否 | 默认 600 |
 | `APP_TOTP_VERIFY_WINDOW` | 否 | 0 或 1，默认 1（前后各一步） |
+| `APP_TOTP_ALLOW_HEADER_CREDENTIALS` | 否 | 默认 false；开启后才读取 `X-TOTP-Code`/`X-Password` |
 | `APP_RECOVERY_CODE_COUNT` | 否 | 默认 10，传给恢复码边界 |
 
 生成两个随机值：
@@ -162,6 +167,26 @@ KEK 不合法时启动直接报配置错误，错误消息带上述生成命令�
 
 ## 6. 本地运行
 
+### 6.1 一键复现（推荐）
+
+安装 Docker 后，在仓库根目录执行（Windows 用 PowerShell 7 或 Windows PowerShell）：
+
+```bash
+pwsh ./scripts/verify.ps1          # Windows
+bash scripts/verify.sh             # Linux / macOS
+```
+
+脚本会启动 `compose.test.yaml` 中的 PostgreSQL 16 与 Redis（容器名 `iam-totp-pg`、
+`iam-totp-redis`，默认端口 5433/6379），等待健康检查，设置两个测试环境变量，
+执行 `python -m pytest -q`，最后 `docker compose down -v` 并透传退出码。镜像首次
+拉取需要联网，缓存后测试阶段不再访问网络。若默认端口被占用，可设置
+`POSTGRES_PORT`/`REDIS_PORT` 改用其他端口（脚本会同步测试 URL）。
+
+不采用 SQLite 替身：迁移使用 PostgreSQL 专有的 UUID、JSONB 与部分唯一索引，
+替身会掩盖真实行为，因此复现依赖随仓库自带容器编排提供。
+
+### 6.2 手工运行
+
 ```bash
 python -m venv .venv
 # Windows: .venv\Scripts\activate    Linux/macOS: source .venv/bin/activate
@@ -169,7 +194,7 @@ pip install -r requirements-dev.txt
 
 # 可选：只启动 PostgreSQL 16 与 Redis
 # 先在 .env 中设置 POSTGRES_PASSWORD，再执行：
-docker compose up -d
+docker compose -f compose.yaml -f compose.test.yaml up -d postgres redis
 
 cp .env.example .env
 # 填写 .env 中所有空值，然后：
@@ -190,6 +215,8 @@ curl http://127.0.0.1:8000/healthz
 ## 7. 测试
 
 测试会重建目标库的 `public` schema，必须使用独立测试库，不能指向生产库。
+`scripts/verify.ps1` / `scripts/verify.sh` 是推荐入口；手工执行时先准备
+PostgreSQL 16 与 Redis，再：
 
 ```bash
 export TEST_DATABASE_URL="postgresql+psycopg://$PGUSER:$PGPASSWORD@127.0.0.1:5432/iam_totp_test"
@@ -197,7 +224,7 @@ export TEST_REDIS_URL="redis://127.0.0.1:6379/5"
 python -m pytest -v
 ```
 
-当前结果：67 passed。证据见 `docs/evidence/pytest-run.txt` 与 `docs/evidence/pytest-junit.xml`。
+当前结果：68 passed。证据见 `docs/evidence/pytest-run.txt` 与 `docs/evidence/pytest-junit.xml`。
 四条验收标准的对应测试：
 
 | 验收 | 测试 |
@@ -217,6 +244,7 @@ python -m pytest -v
 - `tests/test_flow.py::test_disable_retains_ciphertext_for_audit`
 - `tests/test_flow.py::test_disable_with_headers_only_succeeds`
 - `tests/test_flow.py::test_disable_conflicting_body_and_header_is_rejected`
+- `tests/test_flow.py::test_headers_are_ignored_when_switch_is_off`
 - `tests/test_flow.py::test_confirm_rejects_older_step_for_active_row`
 - `tests/test_flow.py::test_disable_second_close_same_step_is_not_enabled`
 - `tests/test_flow.py::test_confirm_calls_recovery_stub_once`；同窗口/旧步进：`test_same_step_code_is_accepted`、`test_disable_rejects_older_step`
@@ -230,7 +258,8 @@ python -m pytest -v
 - `generate_data_key() -> DataKey`：返回明文 DEK、包装后的 DEK 和 `key_version`；
 - `unwrap_data_key(wrapped, key_version) -> bytes`：按版本解包 DEK。
 
-`LocalKmsStub` 用 `APP_KMS_MASTER_KEY_B64` 作为 KEK、AES-256-GCM 包装 DEK，只用于开发和本工单交付。
+`LocalKmsStub` 仅在 `APP_KMS_BACKEND=local-stub` 时由 `build_kms()` 启用；它用
+`APP_KMS_MASTER_KEY_B64` 作为 KEK、AES-256-GCM 包装 DEK，只用于开发和本工单交付。
 KEK 必须解码为恰好 32 字节且至少含 16 种不同字节值；全零、单字节重复和明显低熵值在构造时
 即被拒绝，不会静默回退。接入云 KMS 后该环境变量不再使用。接入云 KMS 时：
 
@@ -261,6 +290,8 @@ confirm 已先提交 TOTP 绑定，再调用本边界；边界抛异常时只记
 - 恢复码生成是边界桩，真实码表由同阶段其他工单提供；桩异常不影响已提交的绑定结果。
 - 登录限流、审计日志落库、邮件通知不在本工单范围。
 - 依赖服务器与客户端时钟同步；`APP_TOTP_VERIFY_WINDOW=1` 允许前后各 30 秒偏差。
+- header 凭据通道默认关闭；开启后请求头可能进入代理日志，只应在可信代理且不记录
+  请求头的部署中启用。
 - 关闭流程需要同时持有登录密码与当前动态码；策略角色不因任何凭据而放行。
 - 登录、confirm、disable 共享旧步进拒绝：只拒步进小于已用值的码，同一窗口同一步进可重复提交。
 - 关闭后保留 `secret_ciphertext`/`data_key_ciphertext` 与 `key_version`，仅以 `deleted_at` 标记失效；

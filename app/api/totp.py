@@ -276,11 +276,13 @@ def disable_totp(
     """Disable TOTP only with both the current code and the login password.
 
     The requirement does not mandate where those two values travel.  The
-    endpoint therefore accepts a JSON body ``{"code", "password"}`` and,
-    because some proxies drop DELETE bodies, the case-insensitive headers
-    ``X-TOTP-Code`` and ``X-Password`` as a fallback; a field missing from
-    the body is taken from its header.  Supplying a field in both places
-    with different values is rejected with HTTP 401 ``invalid_credentials``.
+    endpoint accepts a JSON body ``{"code", "password"}`` by default; the
+    case-insensitive headers ``X-TOTP-Code`` and ``X-Password`` are only
+    read when ``APP_TOTP_ALLOW_HEADER_CREDENTIALS`` is true, because some
+    proxies drop DELETE bodies and headers can leak into access logs.  A
+    missing body field falls back to its header when that switch is on.
+    Supplying a field in both places with different values is rejected with
+    HTTP 401 ``invalid_credentials`` when the switch is on.
     Policy roles are checked first: they always receive HTTP 403 regardless
     of the credentials they present. On success the row is soft deleted and
     ``users.totp_enabled`` is cleared; the ciphertext is retained for audit
@@ -290,7 +292,9 @@ def disable_totp(
     if settings.is_totp_required_for(list(user.roles or [])):
         raise totp_required_role()
     otp_code, login_secret = _resolve_disable_credentials(
-        payload, x_totp_code, x_password
+        payload,
+        x_totp_code if settings.allow_header_credentials else None,
+        x_password if settings.allow_header_credentials else None,
     )
     record = db.scalar(
         select(UserTotp)

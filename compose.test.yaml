@@ -1,0 +1,14 @@
+# Test profile for scripts/verify.ps1 and scripts/verify.sh.
+# Use together with the base file:
+#   docker compose -f compose.yaml -f compose.test.yaml up -d postgres redis
+name: iam-totp-2953
+
+services:
+  postgres:
+    container_name: iam-totp-pg
+    environment:
+      POSTGRES_USER: iam
+      POSTGRES_DB: iam_totp_test
+      POSTGRES_PASSWORD: iam
+  redis:
+    container_name: iam-totp-redis
