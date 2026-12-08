@@ -42,7 +42,7 @@ app/
   main.py              FastAPI 应用与错误处理
   cli.py               建机构、建账号的运维命令
 alembic/versions/20261208_0001_create_iam_totp.py
-tests/                 110 条自动化测试（33 条离线单元 + 77 条端到端）
+tests/                 113 条自动化测试（36 条离线单元 + 77 条端到端）
 docs/evidence/         实跑证据
 ```
 
@@ -177,7 +177,7 @@ bash scripts/verify-unit.sh          # Linux / macOS
 ```
 
 期望输出 `33 passed`。该子集覆盖 KEK 校验、信封 seal/open 与 AAD、pending/生产域隔离、
-TOTP 步进与 ±1 窗口、错误码映射和配置解析。全量 `110` 项另需 PostgreSQL 16/Redis，
+TOTP 步进与 ±1 窗口、错误码映射和配置解析。全量 `113` 项另需 PostgreSQL 16/Redis，
 由下一节的一键脚本执行；首次拉镜像需要联网，镜像缓存后测试阶段不再访问网络。
 
 ### 6.1 一键复现（推荐）
@@ -240,7 +240,7 @@ export TEST_REDIS_URL="redis://127.0.0.1:6379/5"
 python -m pytest -v
 ```
 
-当前结果：`110 passed`（33 条离线单元 + 77 条端到端）。证据见
+当前结果：`113 passed`（36 条离线单元 + 77 条端到端）。证据见
 `docs/evidence/pytest-run.txt`、`docs/evidence/pytest-junit.xml` 与 `docs/evidence/unit-run.txt`。
 四条验收标准的对应测试：
 
@@ -264,6 +264,7 @@ python -m pytest -v
 - `tests/test_flow.py::test_headers_are_ignored_when_switch_is_off`
 - `tests/test_flow.py::test_setup_response_disables_caching`
 - `tests/test_flow.py::test_setup_failure_cleans_pending_key`；原子提交：`test_confirm_step_and_row_commit_atomically`、`test_confirm_commit_failure_clears_pending`；QR 离线：`tests/unit/test_qr_offline.py::test_qr_png_is_rendered_without_network`
+- `tests/unit/test_password_hash.py`：scrypt 加盐、正确/错误口令、`password_hash` 非明文
 - `tests/test_cli_purge.py::test_purge_disabled_totp_only_removes_rows_older_than_cutoff`
 - `tests/test_flow.py::test_confirm_rejects_older_step_for_active_row`
 - `tests/test_flow.py::test_disable_second_close_same_step_is_not_enabled`
