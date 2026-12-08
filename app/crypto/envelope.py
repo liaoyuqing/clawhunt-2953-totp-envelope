@@ -74,6 +74,11 @@ def open_secret(
     put it in a response.
 
     """
+    if (
+        not sealed.secret_ciphertext.strip()
+        or not sealed.data_key_ciphertext.strip()
+    ):
+        raise EnvelopeError("inactive seal")
     try:
         data_key = kms.unwrap_data_key(
             sealed.data_key_ciphertext, sealed.key_version

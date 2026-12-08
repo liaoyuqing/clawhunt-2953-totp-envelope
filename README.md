@@ -42,7 +42,7 @@ app/
   main.py              FastAPI 应用与错误处理
   cli.py               建机构、建账号的运维命令
 alembic/versions/20261208_0001_create_iam_totp.py
-tests/                 50 条自动化测试
+tests/                 53 条自动化测试
 docs/evidence/         实跑证据
 ```
 
@@ -51,7 +51,8 @@ docs/evidence/         实跑证据
 1. **口令**：标准库 `hashlib.scrypt`（N=16384、r=8、p=1、dklen=32，每账号 16 字节随机盐），
    校验使用 `hmac.compare_digest`。数据库只存散列。
 2. **待绑定密钥**：以信封加密记录写入 Redis，只保存 600 秒，confirm 成功后删除；
-   Redis 值不含 Base32 明文，明文只存在于进程内。响应体不额外返回裸密钥，密钥只出现在 otpauth URI 中。
+   Redis 值不含 Base32 明文，明文只存在于进程内。响应体不额外返回裸密钥；
+   setup 的二维码 PNG 是同一 otpauth URI 的栅格化形式，不是第二份独立明文。
 3. **信封加密**：每条 `user_totp` 使用独立的 256 位 DEK；`secret_ciphertext` 为 AES-256-GCM 密文，
    AAD 绑定 `user_totp:{user_id}:{key_version}`；`data_key_ciphertext` 为 KEK 包装后的 DEK，
    `key_version` 单独成列，支持后续轮换时按版本解旧数据。
@@ -112,7 +113,8 @@ issuer 单独作为查询参数。
 
 - 策略角色：403 `totp_required_role`（先于任何凭据校验）。
 - 未启用：409 `totp_not_enabled`；口令错误：401 `invalid_password`；码错误：401 `invalid_totp_code`。
-- 成功：软删除 `user_totp`、清空两段密文、`users.totp_enabled=false`，返回 `disabled_at`。
+- 成功：软删除 `user_totp`、保留两段密文供审计、`users.totp_enabled=false`，返回 `disabled_at`。
+  关闭保留密文而非物理清除；软删除行不参与校验，如需物理清除可加定期清理任务。
 
 ### 4.5 其他
 
@@ -180,7 +182,7 @@ export TEST_REDIS_URL="redis://127.0.0.1:6379/5"
 python -m pytest -v
 ```
 
-当前结果：50 passed。证据见 `docs/evidence/pytest-run.txt` 与 `docs/evidence/pytest-junit.xml`。
+当前结果：53 passed。证据见 `docs/evidence/pytest-run.txt` 与 `docs/evidence/pytest-junit.xml`。
 四条验收标准的对应测试：
 
 | 验收 | 测试 |
@@ -195,6 +197,9 @@ python -m pytest -v
 - `tests/test_acceptance.py::test_pending_secret_is_encrypted_in_redis`
 - `tests/test_acceptance.py::test_tampered_pending_ciphertext_is_rejected`
 - `tests/test_flow.py::test_recovery_code_failure_does_not_break_binding`
+- `tests/test_flow.py::test_login_after_disable_is_single_factor`
+- `tests/test_flow.py::test_disable_with_inactive_envelope_returns_not_enabled`
+- `tests/test_flow.py::test_disable_retains_ciphertext_for_audit`
 
 ## 8. KMS 对接点
 
@@ -233,3 +238,5 @@ confirm 已先提交 TOTP 绑定，再调用本边界；边界抛异常时只记
 - 登录限流、审计日志落库、邮件通知不在本工单范围。
 - 依赖服务器与客户端时钟同步；`APP_TOTP_VERIFY_WINDOW=1` 允许前后各 30 秒偏差。
 - 关闭流程需要同时持有登录密码与当前动态码；策略角色不因任何凭据而放行。
+- 关闭后保留 `secret_ciphertext`/`data_key_ciphertext` 与 `key_version`，仅以 `deleted_at` 标记失效；
+  解密入口先判 `totp_enabled` 与 `deleted_at IS NULL`，空载荷在信封层被拒绝（`inactive seal`）。

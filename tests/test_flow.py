@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import urllib.parse
+import uuid
 
 import pytest
 from sqlalchemy import select, text
@@ -188,8 +189,8 @@ def test_member_can_disable_with_code_and_password(client) -> None:
     row = active_totp_row(seed.member_id)
     assert row is not None
     assert row.deleted_at is not None
-    assert row.secret_ciphertext == ""
-    assert row.data_key_ciphertext == ""
+    assert row.secret_ciphertext != ""
+    assert row.data_key_ciphertext != ""
 
     from app.db import get_session_factory
     from app.models import User
@@ -283,6 +284,101 @@ def test_rebinding_after_disable_creates_one_active_row(client) -> None:
         total = session.execute(text("SELECT count(*) FROM user_totp")).scalar_one()
     assert active == 1
     assert total == 2
+
+
+def test_login_after_disable_is_single_factor(client) -> None:
+    """A disabled account logs in with the password alone and never 500s."""
+    seed = seed_users()
+    token = access_token(client, seed, seed.member_login)
+    secret = enable_totp(client, token)
+    session_token = login(
+        client, seed, seed.member_login, code=code_for(secret, 1)
+    ).json()["access_token"]
+    disabled = client.request(
+        "DELETE",
+        "/api/iam/me/totp",
+        headers=bearer(session_token),
+        json={"code": code_for(secret, 1), "password": LOGIN_PASSPHRASE},
+    )
+    assert disabled.status_code == 200, disabled.text
+
+    relogin = login(client, seed, seed.member_login)
+    assert relogin.status_code == 200, relogin.text
+    assert relogin.json()["scope"] == "session"
+
+
+def test_disable_with_inactive_envelope_returns_not_enabled(
+    client, monkeypatch
+) -> None:
+    """An empty pair of ciphertext columns is 409, not an AES-GCM 500."""
+    from app.config import get_settings
+    from app.crypto.envelope import EnvelopeError, SealedSecret, open_secret
+    from app.crypto.kms import build_kms
+    from app.db import get_session_factory
+
+    with pytest.raises(EnvelopeError, match="inactive seal"):
+        open_secret(
+            SealedSecret(
+                secret_ciphertext=" ",
+                data_key_ciphertext="",
+                key_version="local-kek-v1",
+            ),
+            uuid.uuid4(),
+            build_kms(get_settings()),
+        )
+
+    seed = seed_users()
+    token = access_token(client, seed, seed.member_login)
+    secret = enable_totp(client, token)
+    session_token = login(
+        client, seed, seed.member_login, code=code_for(secret, 1)
+    ).json()["access_token"]
+    with get_session_factory()() as session:
+        session.execute(
+            text(
+                "UPDATE user_totp SET secret_ciphertext = '', "
+                "data_key_ciphertext = '' WHERE user_id = :uid"
+            ),
+            {"uid": seed.member_id},
+        )
+        session.commit()
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("open_secret must not run for an inactive row")
+
+    monkeypatch.setattr("app.api.totp.open_secret", fail_if_called)
+    response = client.request(
+        "DELETE",
+        "/api/iam/me/totp",
+        headers=bearer(session_token),
+        json={"code": code_for(secret, 2), "password": LOGIN_PASSPHRASE},
+    )
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "totp_not_enabled"
+
+
+def test_disable_retains_ciphertext_for_audit(client) -> None:
+    """Disabling soft deletes the row and leaves both ciphertext columns."""
+    seed = seed_users()
+    token = access_token(client, seed, seed.member_login)
+    secret = enable_totp(client, token)
+    session_token = login(
+        client, seed, seed.member_login, code=code_for(secret, 1)
+    ).json()["access_token"]
+    response = client.request(
+        "DELETE",
+        "/api/iam/me/totp",
+        headers=bearer(session_token),
+        json={"code": code_for(secret, 1), "password": LOGIN_PASSPHRASE},
+    )
+    assert response.status_code == 200, response.text
+
+    row = active_totp_row(seed.member_id)
+    assert row is not None and row.deleted_at is not None
+    assert row.secret_ciphertext != ""
+    assert row.data_key_ciphertext != ""
+    assert row.key_version == "local-kek-v1"
+
 
 def test_recovery_code_failure_does_not_break_binding(client, monkeypatch) -> None:
     """A failing recovery-code stub must not roll back a successful binding."""

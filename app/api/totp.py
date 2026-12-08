@@ -223,8 +223,9 @@ def disable_totp(
     """Disable TOTP only with both the current code and the login password.
 
     Policy roles are checked first: they always receive HTTP 403 regardless
-    of the credentials they present. On success the ciphertext is erased,
-    the row is soft deleted and ``users.totp_enabled`` is cleared.
+    of the credentials they present. On success the row is soft deleted and
+    ``users.totp_enabled`` is cleared; the ciphertext is retained for audit
+    and the inactive row is excluded from every verification path.
     """
     user = context.user
     if settings.is_totp_required_for(list(user.roles or [])):
@@ -235,7 +236,12 @@ def disable_totp(
             UserTotp.deleted_at.is_(None),
         )
     )
-    if record is None or not user.totp_enabled:
+    if (
+        record is None
+        or not user.totp_enabled
+        or not record.secret_ciphertext.strip()
+        or not record.data_key_ciphertext.strip()
+    ):
         raise totp_not_enabled()
     if not verify_password(payload.password, user.password_hash):
         raise invalid_password()
@@ -268,8 +274,6 @@ def disable_totp(
     now = datetime.now(timezone.utc)
     record.last_used_step = max(record.last_used_step or 0, step)
     record.deleted_at = now
-    record.secret_ciphertext = ""
-    record.data_key_ciphertext = ""
     user.totp_enabled = False
     db.commit()
     redis_client.delete(pending_key(user.id))

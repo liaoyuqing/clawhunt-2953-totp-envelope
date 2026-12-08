@@ -66,6 +66,7 @@ def login(
             "Organization code, login name or password is incorrect.",
         )
 
+    record: UserTotp | None = None
     if user.totp_enabled:
         record = db.scalar(
             select(UserTotp).where(
@@ -73,8 +74,13 @@ def login(
                 UserTotp.deleted_at.is_(None),
             )
         )
-        if record is None:
-            raise totp_state_inconsistent()
+    envelope_ready = (
+        record is not None
+        and bool(record.secret_ciphertext.strip())
+        and bool(record.data_key_ciphertext.strip())
+    )
+    if envelope_ready:
+        assert record is not None
         if not payload.totp_code:
             raise AppError(
                 401,
@@ -113,12 +119,17 @@ def login(
         db.commit()
         scope = "session"
         setup_required = False
-    elif settings.is_totp_required_for(list(user.roles or [])):
-        scope = "totp_setup"
-        setup_required = True
     else:
-        scope = "session"
-        setup_required = False
+        if user.totp_enabled:
+            logger.warning(
+                "auth.login.inactive_envelope user_id=%s", user.id
+            )
+        if settings.is_totp_required_for(list(user.roles or [])):
+            scope = "totp_setup"
+            setup_required = True
+        else:
+            scope = "session"
+            setup_required = False
 
     token, expires_in = create_access_token(
         user_id=user.id,
