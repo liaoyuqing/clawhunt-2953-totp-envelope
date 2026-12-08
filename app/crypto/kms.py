@@ -18,7 +18,9 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from app.config import Settings
 from app.crypto.kek import KEK_GENERATION_COMMAND, KekError, validate_kek_bytes
@@ -103,14 +105,21 @@ class LocalKmsStub:
             raise KmsError("wrapped data key failed authentication") from exc
 
 
-def build_kms(settings: Settings) -> KmsClient:
-    """Build the configured KMS adapter.
+PENDING_KEK_INFO = b"member-space/totp-pending/v1"
+PENDING_KEY_VERSION_SUFFIX = "-pending"
 
-    Only the local stub ships in this repository.  A cloud adapter must keep
-    the same ``KmsClient`` contract and honour ``key_version`` so old rows
-    stay decryptable after a rotation.
 
-    """
+def derive_pending_kek(master_key: bytes) -> bytes:
+    """Derive the pending-setup KEK in a domain separate from stored rows."""
+    return HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=b"",
+        info=PENDING_KEK_INFO,
+    ).derive(master_key)
+
+
+def _decode_master_key(settings: Settings) -> bytes:
     if settings.kms_backend != "local-stub":
         raise KmsError(
             "unsupported APP_KMS_BACKEND; the delivered build provides local-stub"
@@ -122,4 +131,28 @@ def build_kms(settings: Settings) -> KmsClient:
             "APP_KMS_MASTER_KEY_B64 is not valid base64; generate a "
             f"replacement with {KEK_GENERATION_COMMAND}"
         ) from exc
-    return LocalKmsStub(master_key, settings.kms_key_version)
+    try:
+        validate_kek_bytes(master_key)
+    except KekError as exc:
+        raise KmsError(str(exc)) from exc
+    return master_key
+
+
+def build_kms(settings: Settings) -> KmsClient:
+    """Build the KMS adapter used for confirmed ``user_totp`` rows.
+
+    Only the local stub ships in this repository.  A cloud adapter must keep
+    the same ``KmsClient`` contract and honour ``key_version`` so old rows
+    stay decryptable after a rotation.
+
+    """
+    return LocalKmsStub(_decode_master_key(settings), settings.kms_key_version)
+
+
+def build_pending_kms(settings: Settings) -> KmsClient:
+    """Build the pending-setup adapter with a distinct KEK and key version."""
+    pending_kek = derive_pending_kek(_decode_master_key(settings))
+    return LocalKmsStub(
+        pending_kek,
+        f"{settings.kms_key_version}{PENDING_KEY_VERSION_SUFFIX}",
+    )

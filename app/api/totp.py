@@ -23,7 +23,7 @@ from app.crypto.envelope import (
 )
 from app.crypto.kms import KmsClient
 from app.db import get_db
-from app.dependencies import AuthContext, get_auth_context, get_kms, require_session
+from app.dependencies import AuthContext, get_auth_context, get_kms, get_pending_kms, require_session
 from app.errors import (
     conflicting_disable_credentials,
     disable_credentials_required,
@@ -97,7 +97,7 @@ def _resolve_disable_credentials(
 def setup_totp(
     response: Response, context: AuthContext = Depends(get_auth_context),
     settings: Settings = Depends(get_settings),
-    kms: KmsClient = Depends(get_kms),
+    pending_kms: KmsClient = Depends(get_pending_kms),
     redis_client: redis.Redis = Depends(get_redis),
 ) -> TotpSetupResponse:
     """Create a pending 160-bit secret and return the otpauth URI and QR PNG.
@@ -119,7 +119,7 @@ def setup_totp(
     )
     qr_png_base64 = render_qr_png_base64(uri)
     ttl = settings.totp_pending_ttl_seconds
-    sealed = seal_pending(secret, user.id, kms)
+    sealed = seal_pending(secret, user.id, pending_kms)
     pending_payload = {
         "v": 1,
         "key_version": sealed.key_version,
@@ -151,7 +151,7 @@ def confirm_totp(
     context: AuthContext = Depends(get_auth_context),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
-    kms: KmsClient = Depends(get_kms),
+    kms: KmsClient = Depends(get_kms), pending_kms: KmsClient = Depends(get_pending_kms),
     redis_client: redis.Redis = Depends(get_redis),
 ) -> TotpConfirmResponse:
     """Verify the pending secret, envelope-encrypt it and enable TOTP.
@@ -185,7 +185,7 @@ def confirm_totp(
                 key_version=key_version,
             ),
             user.id,
-            kms,
+            pending_kms,
         )
     except (ValueError, TypeError, AttributeError, KeyError, EnvelopeError) as exc:
         redis_client.delete(pending_key(user.id))

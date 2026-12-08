@@ -42,7 +42,7 @@ app/
   main.py              FastAPI 应用与错误处理
   cli.py               建机构、建账号的运维命令
 alembic/versions/20261208_0001_create_iam_totp.py
-tests/                 69 条自动化测试
+tests/                 72 条自动化测试
 docs/evidence/         实跑证据
 ```
 
@@ -52,7 +52,7 @@ docs/evidence/         实跑证据
    校验使用 `hmac.compare_digest`。数据库只存散列。
 2. **待绑定密钥**：以信封加密记录写入 Redis，只保存 600 秒，confirm 成功后删除；
    Redis 值不含 Base32 明文，明文只存在于进程内。响应体不额外返回裸密钥；
-   setup 的二维码 PNG 是同一 otpauth URI 的栅格化形式，不是第二份独立明文。
+   setup 的二维码 PNG 是同一 otpauth URI 的栅格化形式，不是第二份独立明文。pending 与生产记录使用不同 KEK 域：pending 密钥由 HKDF-SHA256 从主 KEK 派生，info=`member-space/totp-pending/v1`，key_version 为 `local-kek-v1-pending`，生产域不能直接解 pending 密文，反之亦然；主 KEK 仍是根。
 3. **信封加密**：每条 `user_totp` 使用独立的 256 位 DEK；`secret_ciphertext` 为 AES-256-GCM 密文，
    AAD 绑定 `user_totp:{user_id}:{key_version}`；`data_key_ciphertext` 为 KEK 包装后的 DEK，
    `key_version` 单独成列，支持后续轮换时按版本解旧数据。
@@ -224,7 +224,7 @@ export TEST_REDIS_URL="redis://127.0.0.1:6379/5"
 python -m pytest -v
 ```
 
-当前结果：69 passed。证据见 `docs/evidence/pytest-run.txt` 与 `docs/evidence/pytest-junit.xml`。
+当前结果：72 passed。证据见 `docs/evidence/pytest-run.txt` 与 `docs/evidence/pytest-junit.xml`。
 四条验收标准的对应测试：
 
 | 验收 | 测试 |
@@ -236,8 +236,8 @@ python -m pytest -v
 
 安全回归：
 
-- `tests/test_acceptance.py::test_pending_secret_is_encrypted_in_redis`
-- `tests/test_acceptance.py::test_tampered_pending_ciphertext_is_rejected`
+- `tests/test_acceptance.py::test_pending_secret_is_encrypted_in_redis`；`test_pending_key_uses_separate_domain`
+- `tests/test_acceptance.py::test_tampered_pending_ciphertext_is_rejected`；`test_setup_confirm_roundtrip_uses_production_domain`
 - `tests/test_flow.py::test_recovery_code_failure_does_not_break_binding`
 - `tests/test_flow.py::test_login_after_disable_is_single_factor`
 - `tests/test_flow.py::test_disable_with_inactive_envelope_returns_not_enabled`
@@ -249,7 +249,7 @@ python -m pytest -v
 - `tests/test_flow.py::test_confirm_rejects_older_step_for_active_row`
 - `tests/test_flow.py::test_disable_second_close_same_step_is_not_enabled`
 - `tests/test_flow.py::test_confirm_calls_recovery_stub_once`；同窗口/旧步进：`test_same_step_code_is_accepted`、`test_disable_rejects_older_step`
-- `tests/test_crypto.py::test_local_kms_rejects_low_entropy_or_short_kek`
+- `tests/test_crypto.py::test_local_kms_rejects_low_entropy_or_short_kek`；pending 域隔离：`test_pending_domain_is_separate_from_stored_rows`
 - `tests/test_crypto.py::test_settings_rejects_low_entropy_master_key`
 
 ## 8. KMS 对接点
@@ -260,7 +260,7 @@ python -m pytest -v
 - `unwrap_data_key(wrapped, key_version) -> bytes`：按版本解包 DEK。
 
 `LocalKmsStub` 仅在 `APP_KMS_BACKEND=local-stub` 时由 `build_kms()` 启用；它用
-`APP_KMS_MASTER_KEY_B64` 作为 KEK、AES-256-GCM 包装 DEK，只用于开发和本工单交付。
+`APP_KMS_MASTER_KEY_B64` 作为 KEK、AES-256-GCM 包装 DEK，只用于开发和本工单交付。`build_kms()` 用主 KEK 域写 `user_totp`；`build_pending_kms()` 用 HKDF-SHA256（info=`member-space/totp-pending/v1`）派生独立 pending KEK，key_version 加 `-pending` 后缀，两个域的密文不能互相解出。
 KEK 必须解码为恰好 32 字节且至少含 16 种不同字节值；全零、单字节重复和明显低熵值在构造时
 即被拒绝，不会静默回退。接入云 KMS 后该环境变量不再使用。接入云 KMS 时：
 
@@ -285,7 +285,7 @@ confirm 已先提交 TOTP 绑定，再调用本边界；边界抛异常时只记
 - `LocalKmsStub` 是本地桩，KEK 来自环境变量、密文在库，生产必须替换为云 KMS 或 HSM；
   本地桩只接受 32 字节高熵 KEK，替换云 KMS 后 `APP_KMS_MASTER_KEY_B64` 不再使用。
 - pending 记录已信封加密（AAD `totp-pending:{user_id}:{key_version}`），Redis 中没有 Base32 明文；
-  攻破 Redis 仍需 KMS KEK 才能解密。
+  攻破 Redis 仍需 KMS KEK 才能解密。pending 使用独立派生的 KEK 域，不能与生产行互相解开。
 - Python 无法确定性清零字符串内存；本实现仅在用完后 `del` 引用、不写日志、不落库，
   生产建议进程隔离/最小权限，并保持日志脱敏。
 - 恢复码生成是边界桩，真实码表由同阶段其他工单提供；桩异常不影响已提交的绑定结果。

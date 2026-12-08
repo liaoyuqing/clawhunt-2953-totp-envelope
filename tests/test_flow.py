@@ -384,7 +384,7 @@ def test_confirm_rejects_older_step_for_active_row(client) -> None:
     """A live row whose last_used_step is ahead rejects an older code."""
     from app.config import get_settings
     from app.crypto.envelope import seal_pending
-    from app.crypto.kms import build_kms
+    from app.crypto.kms import build_pending_kms
     from app.db import get_session_factory
     from app.redis_store import get_redis, pending_key
 
@@ -409,7 +409,7 @@ def test_confirm_rejects_older_step_for_active_row(client) -> None:
         )
         session.commit()
 
-    sealed = seal_pending(secret, seed.member_id, build_kms(get_settings()))
+    sealed = seal_pending(secret, seed.member_id, build_pending_kms(get_settings()))
     get_redis().set(
         pending_key(seed.member_id),
         json.dumps(

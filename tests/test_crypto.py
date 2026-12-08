@@ -13,10 +13,12 @@ from app.config import Settings
 from app.crypto.envelope import (
     EnvelopeError,
     SealedSecret,
+    open_pending,
     open_secret,
+    seal_pending,
     seal_secret,
 )
-from app.crypto.kms import KmsError, LocalKmsStub, build_kms
+from app.crypto.kms import KmsError, LocalKmsStub, build_kms, build_pending_kms
 from app.services.totp import (
     SECRET_BASE32_LENGTH,
     TotpCodeInvalid,
@@ -100,6 +102,31 @@ def test_envelope_rejects_tampering_and_unknown_key_version() -> None:
     )
     with pytest.raises(EnvelopeError):
         open_secret(rotated, user_id, kms)
+
+
+def test_pending_domain_is_separate_from_stored_rows() -> None:
+    settings = Settings(
+        database_url="postgresql+psycopg://user:pass@localhost/db",
+        redis_url="redis://localhost:6379/0",
+        jwt_secret="x" * 32,
+        kms_master_key_b64=base64.b64encode(TEST_KEK).decode("ascii"),
+    )
+    production = build_kms(settings)
+    pending = build_pending_kms(settings)
+    user_id = uuid.uuid4()
+    value = "JBSWY3DPEHPK3PXP"
+
+    sealed = seal_pending(value, user_id, pending)
+    assert sealed.key_version == "local-kek-v1-pending"
+    assert sealed.key_version != production.key_version
+    assert open_pending(sealed, user_id, pending) == value
+    with pytest.raises(EnvelopeError):
+        open_pending(sealed, user_id, production)
+
+    stored = seal_secret(value, user_id, production)
+    assert stored.key_version == "local-kek-v1"
+    with pytest.raises(EnvelopeError):
+        open_secret(stored, user_id, pending)
 
 
 def test_each_seal_uses_a_fresh_data_key() -> None:

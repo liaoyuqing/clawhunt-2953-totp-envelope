@@ -213,6 +213,32 @@ def test_pending_secret_is_encrypted_in_redis(client) -> None:
     assert confirm.json()["totp_enabled"] is True
 
 
+def test_pending_key_uses_separate_domain(client) -> None:
+    """The Redis pending record is encrypted under the pending key domain."""
+    from app.config import get_settings
+    from app.redis_store import get_redis, pending_key
+
+    seed = seed_users()
+    token = access_token(client, seed, seed.member_login)
+    setup = client.post("/api/iam/me/totp/setup", headers=bearer(token))
+    assert setup.status_code == 200, setup.text
+
+    pending = json.loads(get_redis().get(pending_key(seed.member_id)))
+    assert pending["key_version"] == "local-kek-v1-pending"
+    assert pending["key_version"] != get_settings().kms_key_version
+
+
+def test_setup_confirm_roundtrip_uses_production_domain(client) -> None:
+    """A normal setup/confirm still stores the row under the production domain."""
+    seed = seed_users()
+    token = access_token(client, seed, seed.member_login)
+    secret = enable_totp(client, token)
+    assert secret
+    row = active_totp_row(seed.member_id)
+    assert row is not None
+    assert row.key_version == "local-kek-v1"
+
+
 def test_tampered_pending_ciphertext_is_rejected(client) -> None:
     """A modified pending ciphertext is treated as an expired setup."""
     from app.redis_store import get_redis, pending_key

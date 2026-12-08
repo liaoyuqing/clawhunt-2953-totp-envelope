@@ -16,7 +16,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
-from app.crypto.kms import KmsClient, build_kms
+from app.crypto.kms import KmsClient, build_kms, build_pending_kms
 from app.db import get_db
 from app.errors import invalid_token, not_authenticated, totp_setup_required
 from app.models import Organization, User
@@ -68,3 +68,7 @@ def require_session(
 
 def get_kms(settings: Settings = Depends(get_settings)) -> KmsClient:
     return build_kms(settings)
+
+
+def get_pending_kms(settings: Settings = Depends(get_settings)) -> KmsClient:
+    return build_pending_kms(settings)
