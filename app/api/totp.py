@@ -247,7 +247,7 @@ def confirm_totp(
     )
     db.add(record)
     user.totp_enabled = True
-    db.commit()
+    _commit_binding(db, redis_client, pending_key(user.id))
     redis_client.delete(pending_key(user.id))
     try:
         issue = issue_recovery_codes(user.id, settings.recovery_code_count)
@@ -364,3 +364,15 @@ def disable_totp(
     redis_client.delete(pending_key(user.id))
     logger.info("totp.disable.succeeded user_id=%s", user.id)
     return TotpDisableResponse(totp_enabled=False, disabled_at=now)
+
+
+def _commit_binding(db: Session, redis_client: redis.Redis, pending: str) -> None:
+    """Commit the binding and clear pending when the transaction fails."""
+    try:
+        db.commit()
+    except Exception:
+        try:
+            redis_client.delete(pending)
+        except Exception:
+            logger.warning("totp.confirm.pending_cleanup_failed", exc_info=True)
+        raise

@@ -1,8 +1,8 @@
-........................................................................ [ 66%]
-.....................................                                    [100%]
-109 passed in 24.57s
- Network iam-totp-2953_default Creating 
+........................................................................ [ 65%]
+......................................                                   [100%]
+110 passed in 24.67s
  Volume iam-totp-2953_pgdata Creating 
+ Network iam-totp-2953_default Creating 
  Volume iam-totp-2953_pgdata Created 
  Network iam-totp-2953_default Created 
  Container iam-totp-redis Creating 

@@ -2,7 +2,7 @@
 
 Runtime used for the recorded evidence: CPython 3.11.9 on Windows.
 
-- `python -m pytest -v`: 109 passed, 0 failed.
+- `python -m pytest -v`: 110 passed, 0 failed.
 - `python -m pytest tests/unit -q`: 33 passed, 0 failed.
 - `python -m alembic current`: 20261208_0001 (head).
 - repo-queue `scan --source`: ok=true, upload_count=63, blocked_files=[], blocked_content=[].

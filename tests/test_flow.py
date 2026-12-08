@@ -693,6 +693,7 @@ def test_confirm_step_and_row_commit_atomically(client, monkeypatch) -> None:
     from app.db import get_session_factory
     from app.main import app
     from app.models import User, UserTotp
+    from app.redis_store import get_redis, pending_key
     from app.services.totp import current_step
 
     seed = seed_users()
@@ -731,6 +732,7 @@ def test_confirm_step_and_row_commit_atomically(client, monkeypatch) -> None:
                 json={"code": otp_code},
             )
     assert response.status_code == 500
+    assert get_redis().exists(pending_key(seed.member_id)) == 0
 
     with get_session_factory()() as session:
         user = session.get(User, seed.member_id)
@@ -744,3 +746,44 @@ def test_confirm_step_and_row_commit_atomically(client, monkeypatch) -> None:
         assert active is None
         old_row = session.get(UserTotp, old_id)
         assert old_row is not None and old_row.last_used_step == old_step
+
+def test_confirm_commit_failure_clears_pending(client, monkeypatch) -> None:
+    """A commit failure must also remove the pending Redis key."""
+    from fastapi.testclient import TestClient
+    from sqlalchemy.orm import Session
+
+    from app.db import get_session_factory
+    from app.main import app
+    from app.models import User, UserTotp
+    from app.redis_store import get_redis, pending_key
+
+    seed = seed_users()
+    token = access_token(client, seed, seed.member_login)
+    setup = client.post("/api/iam/me/totp/setup", headers=bearer(token))
+    assert setup.status_code == 200, setup.text
+    otp_code = code_for(parse_secret(setup.json()["otpauth_uri"]), 0)
+
+    def fail_commit(self) -> None:
+        raise RuntimeError("forced commit failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Session, "commit", fail_commit)
+        with TestClient(app, raise_server_exceptions=False) as failing_client:
+            response = failing_client.post(
+                "/api/iam/me/totp/confirm",
+                headers=bearer(token),
+                json={"code": otp_code},
+            )
+    assert response.status_code == 500
+    assert get_redis().exists(pending_key(seed.member_id)) == 0
+
+    with get_session_factory()() as session:
+        user = session.get(User, seed.member_id)
+        assert user is not None and user.totp_enabled is False
+        active = session.scalar(
+            select(UserTotp).where(
+                UserTotp.user_id == seed.member_id,
+                UserTotp.deleted_at.is_(None),
+            )
+        )
+        assert active is None

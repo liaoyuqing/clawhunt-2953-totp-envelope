@@ -42,7 +42,7 @@ app/
   main.py              FastAPI 应用与错误处理
   cli.py               建机构、建账号的运维命令
 alembic/versions/20261208_0001_create_iam_totp.py
-tests/                 109 条自动化测试（33 条离线单元 + 76 条端到端）
+tests/                 110 条自动化测试（33 条离线单元 + 77 条端到端）
 docs/evidence/         实跑证据
 ```
 
@@ -53,7 +53,7 @@ docs/evidence/         实跑证据
 2. **待绑定密钥**：以信封加密记录写入 Redis，只保存 600 秒，confirm 成功后删除；
    Redis 值不含 Base32 明文，明文只存在于进程内。响应体不额外返回裸密钥；
    setup 的二维码 PNG 是同一 otpauth URI 的栅格化形式，不是第二份独立明文。pending 与生产记录使用不同 KEK 域：pending 密钥由 HKDF-SHA256 从主 KEK 派生，info=`member-space/totp-pending/v1`，key_version 为 `local-kek-v1-pending`，生产域不能直接解 pending 密文，反之亦然；主 KEK 仍是根。
-   setup 在写 pending 后若构造响应失败，会删除该 pending 键并返回 500 `internal_error`，不留下可继续 confirm 的半状态。
+   setup 在写 pending 后若构造响应失败，会删除该 pending 键并返回 500 `internal_error`；confirm 的数据库 commit 失败同样删除 pending 键，均不留下可继续的半状态。
 3. **信封加密**：每条 `user_totp` 使用独立的 256 位 DEK；`secret_ciphertext` 为 AES-256-GCM 密文，
    AAD 绑定 `user_totp:{user_id}:{key_version}`；`data_key_ciphertext` 为 KEK 包装后的 DEK，
    `key_version` 单独成列，支持后续轮换时按版本解旧数据。
@@ -177,7 +177,7 @@ bash scripts/verify-unit.sh          # Linux / macOS
 ```
 
 期望输出 `33 passed`。该子集覆盖 KEK 校验、信封 seal/open 与 AAD、pending/生产域隔离、
-TOTP 步进与 ±1 窗口、错误码映射和配置解析。全量 `109` 项另需 PostgreSQL 16/Redis，
+TOTP 步进与 ±1 窗口、错误码映射和配置解析。全量 `110` 项另需 PostgreSQL 16/Redis，
 由下一节的一键脚本执行；首次拉镜像需要联网，镜像缓存后测试阶段不再访问网络。
 
 ### 6.1 一键复现（推荐）
@@ -240,7 +240,7 @@ export TEST_REDIS_URL="redis://127.0.0.1:6379/5"
 python -m pytest -v
 ```
 
-当前结果：`109 passed`（33 条离线单元 + 76 条端到端）。证据见
+当前结果：`110 passed`（33 条离线单元 + 77 条端到端）。证据见
 `docs/evidence/pytest-run.txt`、`docs/evidence/pytest-junit.xml` 与 `docs/evidence/unit-run.txt`。
 四条验收标准的对应测试：
 
@@ -263,7 +263,7 @@ python -m pytest -v
 - `tests/test_flow.py::test_disable_conflicting_body_and_header_is_rejected`
 - `tests/test_flow.py::test_headers_are_ignored_when_switch_is_off`
 - `tests/test_flow.py::test_setup_response_disables_caching`
-- `tests/test_flow.py::test_setup_failure_cleans_pending_key`；原子提交：`test_confirm_step_and_row_commit_atomically`；QR 离线：`tests/unit/test_qr_offline.py::test_qr_png_is_rendered_without_network`
+- `tests/test_flow.py::test_setup_failure_cleans_pending_key`；原子提交：`test_confirm_step_and_row_commit_atomically`、`test_confirm_commit_failure_clears_pending`；QR 离线：`tests/unit/test_qr_offline.py::test_qr_png_is_rendered_without_network`
 - `tests/test_cli_purge.py::test_purge_disabled_totp_only_removes_rows_older_than_cutoff`
 - `tests/test_flow.py::test_confirm_rejects_older_step_for_active_row`
 - `tests/test_flow.py::test_disable_second_close_same_step_is_not_enabled`
