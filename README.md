@@ -227,6 +227,8 @@ confirm 已先提交 TOTP 绑定，再调用本边界；边界抛异常时只记
 - `LocalKmsStub` 是本地桩，KEK 来自环境变量、密文在库，生产必须替换为云 KMS 或 HSM。
 - pending 记录已信封加密（AAD `totp-pending:{user_id}:{key_version}`），Redis 中没有 Base32 明文；
   攻破 Redis 仍需 KMS KEK 才能解密。
+- Python 无法确定性清零字符串内存；本实现仅在用完后 `del` 引用、不写日志、不落库，
+  生产建议进程隔离/最小权限，并保持日志脱敏。
 - 恢复码生成是边界桩，真实码表由同阶段其他工单提供；桩异常不影响已提交的绑定结果。
 - 登录限流、审计日志落库、邮件通知不在本工单范围。
 - 依赖服务器与客户端时钟同步；`APP_TOTP_VERIFY_WINDOW=1` 允许前后各 30 秒偏差。

@@ -162,6 +162,7 @@ def confirm_totp(
     except TotpCodeInvalid:
         raise invalid_totp_code()
     sealed = seal_secret(secret_value, user.id, kms)
+    del secret_value
     now = datetime.now(timezone.utc)
     record = UserTotp(
         org_id=user.org_id,
@@ -263,6 +264,7 @@ def disable_totp(
         )
     except TotpCodeInvalid:
         raise invalid_totp_code()
+    del secret
     now = datetime.now(timezone.utc)
     record.last_used_step = max(record.last_used_step or 0, step)
     record.deleted_at = now
