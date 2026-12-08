@@ -6,5 +6,6 @@ $env:APP_KMS_BACKEND = "local-stub"
 $env:APP_KMS_MASTER_KEY_B64 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
 
 Write-Host "Running offline unit subset (no external services)..."
-python -m pytest tests/unit -q
+$python = (Get-Command python.exe -ErrorAction Stop).Source
+& $python -m pytest tests/unit -q
 exit $LASTEXITCODE

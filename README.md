@@ -76,7 +76,7 @@ docs/evidence/         实跑证据
 - 普通账号未绑定：返回 `scope=session`、`totp_setup_required=false`。
 - 策略角色未绑定：返回 `scope=totp_setup`、`totp_setup_required=true`。
 - 已绑定但未提交 `totp_code`：401 `totp_required`；码错误：401 `invalid_totp_code`；
-  提交步进早于已用步进：401 `totp_code_reused`；口令错误：401 `invalid_credentials`。
+  提交步进早于已用步进：401 `totp_code_reused`；口令错误：401 `invalid_credentials`。认证类 401 只用于登录与密码错误；绑定/校验流程错误统一 400。
 
 ### 4.2 发起绑定
 
@@ -103,8 +103,8 @@ issuer 单独作为查询参数。
 ```
 
 成功返回 `totp_enabled`、`confirmed_at`、`key_version`、`last_used_step` 和恢复码元信息。
-待绑定密钥不存在或已过期：400 `totp_setup_expired`；码错误：401 `invalid_totp_code`；
-提交步进早于已用步进：401 `totp_code_reused`；已有活跃绑定：409 `totp_already_enabled`。
+待绑定密钥不存在或已过期：400 `totp_setup_expired`；码错误：400 `invalid_totp_code`；
+提交步进早于已用步进：400 `totp_code_reused`；已有活跃绑定：409 `totp_already_enabled`。
 
 ### 4.4 关闭 TOTP
 
@@ -127,10 +127,10 @@ X-Password: <login password>
   优先，字段缺失时取 header；字段在两边同时出现且值相同则取 body。
 - 只有部署在可信代理之后、且代理不记录请求头时才应开启；请求头可能进入代理或
   网关的访问日志，默认关闭可避免口令与动态码被旁路记录。
-- 同一字段在 body 与 header 同时出现且值不同：401 `invalid_credentials`；两边都没有：422 `validation_error`。
+- 同一字段在 body 与 header 同时出现且值不同：400 `invalid_credentials`；两边都没有：422 `validation_error`。
 - 策略角色：403 `totp_required_role`（先于任何凭据校验）。
-- 未启用：409 `totp_not_enabled`；口令错误：401 `invalid_password`；码错误：401 `invalid_totp_code`；
-  提交步进早于已用步进：401 `totp_code_reused`。
+- 未启用：409 `totp_not_enabled`；口令错误：401 `invalid_password`；码错误：400 `invalid_totp_code`；
+  提交步进早于已用步进：400 `totp_code_reused`。
 - 成功：软删除 `user_totp`、保留两段密文供审计、`users.totp_enabled=false`，返回 `disabled_at`。
   关闭保留密文而非物理清除；软删除行不参与校验。按合规要求清理时执行
   `python -m app.cli purge-disabled-totp --older-than-days 30`，物理删除 `deleted_at` 早于阈值的行。

@@ -35,12 +35,12 @@ def totp_setup_expired() -> AppError:
 
 
 def invalid_totp_code() -> AppError:
-    return AppError(401, "invalid_totp_code", "The TOTP code is not valid.")
+    return AppError(400, "invalid_totp_code", "The TOTP code is not valid.")
 
 
 def totp_code_reused() -> AppError:
     return AppError(
-        401,
+        400,
         "totp_code_reused",
         "This TOTP code was already used. Wait for the next code.",
     )
@@ -84,7 +84,7 @@ def disable_credentials_required() -> AppError:
 
 def conflicting_disable_credentials() -> AppError:
     return AppError(
-        401,
+        400,
         "invalid_credentials",
         "Body and header credentials disagree.",
     )

@@ -19,14 +19,14 @@ def test_setup_expired_maps_to_400() -> None:
     assert (error.status_code, error.code) == (400, "totp_setup_expired")
 
 
-def test_invalid_code_maps_to_401() -> None:
+def test_invalid_code_maps_to_400() -> None:
     error = invalid_totp_code()
-    assert (error.status_code, error.code) == (401, "invalid_totp_code")
+    assert (error.status_code, error.code) == (400, "invalid_totp_code")
 
 
-def test_older_step_maps_to_401() -> None:
+def test_older_step_maps_to_400() -> None:
     error = totp_code_reused()
-    assert (error.status_code, error.code) == (401, "totp_code_reused")
+    assert (error.status_code, error.code) == (400, "totp_code_reused")
 
 
 def test_required_role_maps_to_403() -> None:

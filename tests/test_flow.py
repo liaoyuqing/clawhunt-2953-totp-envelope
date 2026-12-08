@@ -107,7 +107,7 @@ def test_confirm_with_wrong_code_keeps_pending_state(client) -> None:
         headers=bearer(token),
         json={"code": wrong},
     )
-    assert response.status_code == 401, response.text
+    assert response.status_code == 400, response.text
     assert response.json()["code"] == "invalid_totp_code"
     from app.redis_store import get_redis, pending_key
 
@@ -238,7 +238,7 @@ def test_disable_rejects_wrong_code(client) -> None:
         headers=bearer(session_token),
         json={"code": code_for(secret, 5), "password": LOGIN_PASSPHRASE},
     )
-    assert response.status_code == 401
+    assert response.status_code == 400
     assert response.json()["code"] == "invalid_totp_code"
 
 
@@ -375,7 +375,7 @@ def test_disable_rejects_older_step(client) -> None:
             "password": LOGIN_PASSPHRASE,
         },
     )
-    assert response.status_code == 401, response.text
+    assert response.status_code == 400, response.text
     assert response.json()["code"] == "totp_code_reused"
 
 
@@ -429,7 +429,7 @@ def test_confirm_rejects_older_step_for_active_row(client) -> None:
         headers=bearer(token),
         json={"code": pyotp.TOTP(secret).at((step - 3) * 30)},
     )
-    assert response.status_code == 401, response.text
+    assert response.status_code == 400, response.text
     assert response.json()["code"] == "totp_code_reused"
 
 
@@ -596,7 +596,7 @@ def test_disable_with_headers_only_succeeds(client, allow_header_credentials) ->
 
 
 def test_disable_conflicting_body_and_header_is_rejected(client, allow_header_credentials) -> None:
-    """A field supplied twice with different values is an explicit 401."""
+    """A field supplied twice with different values is an explicit 400."""
     seed = seed_users()
     token = access_token(client, seed, seed.member_login)
     secret = enable_totp(client, token)
@@ -613,7 +613,7 @@ def test_disable_conflicting_body_and_header_is_rejected(client, allow_header_cr
         },
         json={"code": code_for(secret, 1), "password": LOGIN_PASSPHRASE},
     )
-    assert response.status_code == 401, response.text
+    assert response.status_code == 400, response.text
     assert response.json()["code"] == "invalid_credentials"
     row = active_totp_row(seed.member_id)
     assert row is not None and row.deleted_at is None
