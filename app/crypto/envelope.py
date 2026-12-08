@@ -41,6 +41,10 @@ def _aad(user_id: uuid.UUID, key_version: str) -> bytes:
     return f"user_totp:{user_id}:{key_version}".encode("utf-8")
 
 
+def _pending_aad(user_id: uuid.UUID, key_version: str) -> bytes:
+    return f"totp-pending:{user_id}:{key_version}".encode("utf-8")
+
+
 def seal_secret(
     secret: str, user_id: uuid.UUID, kms: KmsClient
 ) -> SealedSecret:
@@ -84,4 +88,43 @@ def open_secret(
         )
     except (InvalidTag, ValueError, KmsError) as exc:
         raise EnvelopeError("stored TOTP secret cannot be decrypted") from exc
+    return plaintext.decode("utf-8")
+
+
+def seal_pending(secret: str, user_id: uuid.UUID, kms: KmsClient) -> SealedSecret:
+    """Encrypt the short-lived setup secret before it enters Redis."""
+    if not secret:
+        raise ValueError("secret must not be empty")
+    data_key = kms.generate_data_key()
+    nonce = os.urandom(12)
+    ciphertext = AESGCM(data_key.plaintext).encrypt(
+        nonce,
+        secret.encode("utf-8"),
+        _pending_aad(user_id, data_key.key_version),
+    )
+    return SealedSecret(
+        secret_ciphertext=base64.b64encode(nonce + ciphertext).decode("ascii"),
+        data_key_ciphertext=data_key.wrapped,
+        key_version=data_key.key_version,
+    )
+
+
+def open_pending(
+    sealed: SealedSecret, user_id: uuid.UUID, kms: KmsClient
+) -> str:
+    """Decrypt a pending setup secret; failures mean the state is unusable."""
+    try:
+        data_key = kms.unwrap_data_key(
+            sealed.data_key_ciphertext, sealed.key_version
+        )
+        raw = base64.b64decode(sealed.secret_ciphertext, validate=True)
+        if len(raw) <= 12:
+            raise EnvelopeError("pending ciphertext is truncated")
+        plaintext = AESGCM(data_key).decrypt(
+            raw[:12],
+            raw[12:],
+            _pending_aad(user_id, sealed.key_version),
+        )
+    except (InvalidTag, ValueError, KmsError) as exc:
+        raise EnvelopeError("pending TOTP secret cannot be decrypted") from exc
     return plaintext.decode("utf-8")

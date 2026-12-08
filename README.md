@@ -6,7 +6,8 @@
 ## 1. 能力范围
 
 - `POST /api/iam/me/totp/setup`：生成 160 位 Base32 密钥，返回 otpauth URI 与二维码 PNG（base64），
-  密钥写入 Redis `totp:pending:{user_id}`，过期时间 600 秒。
+  信封加密后的 pending 记录写入 Redis `totp:pending:{user_id}`，过期时间 600 秒。
+  明文密钥只存在于进程内，不写入 Redis。
 - `POST /api/iam/me/totp/confirm`：校验待绑定密钥上的 6 位动态码，生成数据密钥（DEK），
   用 AES-256-GCM 加密 TOTP 密钥，再用 KMS 主密钥（KEK）包装 DEK，写入 `user_totp`；
   同时置 `users.totp_enabled = true`，并调用恢复码生成边界。
@@ -41,7 +42,7 @@ app/
   main.py              FastAPI 应用与错误处理
   cli.py               建机构、建账号的运维命令
 alembic/versions/20261208_0001_create_iam_totp.py
-tests/                 45 条自动化测试
+tests/                 50 条自动化测试
 docs/evidence/         实跑证据
 ```
 
@@ -49,8 +50,8 @@ docs/evidence/         实跑证据
 
 1. **口令**：标准库 `hashlib.scrypt`（N=16384、r=8、p=1、dklen=32，每账号 16 字节随机盐），
    校验使用 `hmac.compare_digest`。数据库只存散列。
-2. **待绑定密钥**：只在 Redis 中保存 600 秒，confirm 成功后删除；响应体不额外返回裸密钥，
-   密钥只出现在 otpauth URI 中。
+2. **待绑定密钥**：以信封加密记录写入 Redis，只保存 600 秒，confirm 成功后删除；
+   Redis 值不含 Base32 明文，明文只存在于进程内。响应体不额外返回裸密钥，密钥只出现在 otpauth URI 中。
 3. **信封加密**：每条 `user_totp` 使用独立的 256 位 DEK；`secret_ciphertext` 为 AES-256-GCM 密文，
    AAD 绑定 `user_totp:{user_id}:{key_version}`；`data_key_ciphertext` 为 KEK 包装后的 DEK，
    `key_version` 单独成列，支持后续轮换时按版本解旧数据。
@@ -179,7 +180,7 @@ export TEST_REDIS_URL="redis://127.0.0.1:6379/5"
 python -m pytest -v
 ```
 
-当前结果：45 passed。证据见 `docs/evidence/pytest-run.txt` 与 `docs/evidence/pytest-junit.xml`。
+当前结果：50 passed。证据见 `docs/evidence/pytest-run.txt` 与 `docs/evidence/pytest-junit.xml`。
 四条验收标准的对应测试：
 
 | 验收 | 测试 |
@@ -188,6 +189,12 @@ python -m pytest -v
 | AC2 表中无明文密钥 | `tests/test_acceptance.py::test_ac2_no_plaintext_secret_in_user_totp` |
 | AC3 sys_admin 关闭 403 | `tests/test_acceptance.py::test_ac3_policy_role_disable_is_forbidden` |
 | AC4 pending 过期 400 | `tests/test_acceptance.py::test_ac4_expired_pending_secret_returns_400` |
+
+安全回归：
+
+- `tests/test_acceptance.py::test_pending_secret_is_encrypted_in_redis`
+- `tests/test_acceptance.py::test_tampered_pending_ciphertext_is_rejected`
+- `tests/test_flow.py::test_recovery_code_failure_does_not_break_binding`
 
 ## 8. KMS 对接点
 
@@ -212,11 +219,15 @@ python -m pytest -v
 `app/services/recovery.py::issue_recovery_codes` 是恢复码模块的调用边界。当前实现只返回
 `count`、`backend`、`persisted=false` 元信息，不生成、不记录、不返回任何恢复码。
 接入真实恢复码模块时，在同一函数内生成一次性码、只存散列、仅在 confirm 响应中返回一次。
+confirm 已先提交 TOTP 绑定，再调用本边界；边界抛异常时只记录 warning，绑定保持成功，
+响应返回 `issued=0`、`persisted=false`。
 
 ## 10. 已知边界
 
-- `LocalKmsStub` 是本地桩，主密钥与密文同库存放，生产必须替换为云 KMS 或 HSM。
-- 恢复码生成是边界桩，真实码表由同阶段其他工单提供。
+- `LocalKmsStub` 是本地桩，KEK 来自环境变量、密文在库，生产必须替换为云 KMS 或 HSM。
+- pending 记录已信封加密（AAD `totp-pending:{user_id}:{key_version}`），Redis 中没有 Base32 明文；
+  攻破 Redis 仍需 KMS KEK 才能解密。
+- 恢复码生成是边界桩，真实码表由同阶段其他工单提供；桩异常不影响已提交的绑定结果。
 - 登录限流、审计日志落库、邮件通知不在本工单范围。
 - 依赖服务器与客户端时钟同步；`APP_TOTP_VERIFY_WINDOW=1` 允许前后各 30 秒偏差。
 - 关闭流程需要同时持有登录密码与当前动态码；策略角色不因任何凭据而放行。

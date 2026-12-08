@@ -283,3 +283,43 @@ def test_rebinding_after_disable_creates_one_active_row(client) -> None:
         total = session.execute(text("SELECT count(*) FROM user_totp")).scalar_one()
     assert active == 1
     assert total == 2
+
+def test_recovery_code_failure_does_not_break_binding(client, monkeypatch) -> None:
+    """A failing recovery-code stub must not roll back a successful binding."""
+    seed = seed_users()
+    token = access_token(client, seed, seed.member_login)
+    setup = client.post("/api/iam/me/totp/setup", headers=bearer(token))
+    assert setup.status_code == 200, setup.text
+    secret = parse_secret(setup.json()["otpauth_uri"])
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("recovery backend unavailable")
+
+    monkeypatch.setattr("app.api.totp.issue_recovery_codes", fail)
+    confirm = client.post(
+        "/api/iam/me/totp/confirm",
+        headers=bearer(token),
+        json={"code": code_for(secret)},
+    )
+    assert confirm.status_code == 200, confirm.text
+    assert confirm.json()["totp_enabled"] is True
+    assert confirm.json()["recovery_codes"] == {
+        "issued": 0,
+        "backend": "stub",
+        "persisted": False,
+    }
+
+    from app.db import get_session_factory
+    from app.models import User
+
+    with get_session_factory()() as session:
+        user = session.get(User, seed.member_id)
+        assert user is not None and user.totp_enabled is True
+        active = session.execute(
+            text(
+                "SELECT count(*) FROM user_totp WHERE user_id = :uid "
+                "AND deleted_at IS NULL"
+            ),
+            {"uid": seed.member_id},
+        ).scalar_one()
+    assert active == 1

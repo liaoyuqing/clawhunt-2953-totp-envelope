@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import time
 
 import pytest
@@ -142,6 +144,7 @@ def test_ac3_policy_role_disable_is_forbidden(client, role: str) -> None:
     row = active_totp_row(seed.member_id)
     assert row is not None and row.deleted_at is None
 
+
 def test_ac4_expired_pending_secret_returns_400(client) -> None:
     """AC4: once the Redis pending key expires, confirm fails with a stable code."""
     from app.redis_store import get_redis, pending_key
@@ -181,3 +184,57 @@ def test_ac4_confirm_without_setup_is_totp_setup_expired(client) -> None:
     )
     assert response.status_code == 400, response.text
     assert response.json()["code"] == "totp_setup_expired"
+
+
+def test_pending_secret_is_encrypted_in_redis(client) -> None:
+    """The Redis value must not contain the Base32 secret in plaintext."""
+    from app.redis_store import get_redis, pending_key
+
+    seed = seed_users()
+    token = access_token(client, seed, seed.member_login)
+    setup = client.post("/api/iam/me/totp/setup", headers=bearer(token))
+    assert setup.status_code == 200, setup.text
+    secret = parse_secret(setup.json()["otpauth_uri"])
+
+    raw = get_redis().get(pending_key(seed.member_id))
+    assert raw is not None
+    assert secret not in raw
+    pending = json.loads(raw)
+    assert pending["v"] == 1
+    assert "secret" not in pending
+    assert secret not in pending["ciphertext"]
+
+    confirm = client.post(
+        "/api/iam/me/totp/confirm",
+        headers=bearer(token),
+        json={"code": code_for(secret)},
+    )
+    assert confirm.status_code == 200, confirm.text
+    assert confirm.json()["totp_enabled"] is True
+
+
+def test_tampered_pending_ciphertext_is_rejected(client) -> None:
+    """A modified pending ciphertext is treated as an expired setup."""
+    from app.redis_store import get_redis, pending_key
+
+    seed = seed_users()
+    token = access_token(client, seed, seed.member_login)
+    setup = client.post("/api/iam/me/totp/setup", headers=bearer(token))
+    assert setup.status_code == 200, setup.text
+    secret = parse_secret(setup.json()["otpauth_uri"])
+
+    key = pending_key(seed.member_id)
+    pending = json.loads(get_redis().get(key))
+    blob = bytearray(base64.b64decode(pending["ciphertext"], validate=True))
+    blob[-1] ^= 0xFF
+    pending["ciphertext"] = base64.b64encode(bytes(blob)).decode("ascii")
+    get_redis().set(key, json.dumps(pending), ex=600)
+
+    confirm = client.post(
+        "/api/iam/me/totp/confirm",
+        headers=bearer(token),
+        json={"code": code_for(secret)},
+    )
+    assert confirm.status_code == 400, confirm.text
+    assert confirm.json()["code"] == "totp_setup_expired"
+    assert active_totp_row(seed.member_id) is None

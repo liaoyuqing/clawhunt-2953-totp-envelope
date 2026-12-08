@@ -12,7 +12,14 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
-from app.crypto.envelope import EnvelopeError, SealedSecret, open_secret, seal_secret
+from app.crypto.envelope import (
+    EnvelopeError,
+    SealedSecret,
+    open_pending,
+    open_secret,
+    seal_pending,
+    seal_secret,
+)
 from app.crypto.kms import KmsClient
 from app.db import get_db
 from app.dependencies import AuthContext, get_auth_context, get_kms, require_session
@@ -52,13 +59,15 @@ router = APIRouter(prefix="/api/iam", tags=["totp"])
 def setup_totp(
     context: AuthContext = Depends(get_auth_context),
     settings: Settings = Depends(get_settings),
+    kms: KmsClient = Depends(get_kms),
     redis_client: redis.Redis = Depends(get_redis),
 ) -> TotpSetupResponse:
     """Create a pending 160-bit secret and return the otpauth URI and QR PNG.
 
-    The secret is written to Redis under ``totp:pending:{user_id}`` with a
-    ten minute TTL. It is not yet enabled and it is not stored in the
-    database. The response is the only place the secret is ever returned.
+    An encrypted pending record is written to Redis under
+    ``totp:pending:{user_id}`` with a ten minute TTL. It is not yet enabled
+    and it is not stored in the database. The response is the only place the
+    plaintext secret is ever returned.
     """
     user = context.user
     if user.totp_enabled:
@@ -72,15 +81,19 @@ def setup_totp(
     )
     qr_png_base64 = render_qr_png_base64(uri)
     ttl = settings.totp_pending_ttl_seconds
+    sealed = seal_pending(secret, user.id, kms)
+    pending_payload = {
+        "v": 1,
+        "key_version": sealed.key_version,
+        "ciphertext": sealed.secret_ciphertext,
+        "data_key_ciphertext": sealed.data_key_ciphertext,
+        "org_code": context.org.org_code,
+        "login_name": user.login_name,
+        "issued_at": datetime.now(timezone.utc).isoformat(),
+    }
     redis_client.set(
         pending_key(user.id),
-        json.dumps(
-            {
-                "secret": secret,
-                "issued_at": datetime.now(timezone.utc).isoformat(),
-                "user_id": str(user.id),
-            }
-        ),
+        json.dumps(pending_payload),
         ex=ttl,
     )
     logger.info(
@@ -117,10 +130,26 @@ def confirm_totp(
         raise totp_setup_expired()
     try:
         pending = json.loads(raw)
-        secret_value = pending.get("secret")
-        if not isinstance(secret_value, str) or not secret_value:
-            raise ValueError("missing pending secret")
-    except (ValueError, TypeError, AttributeError) as exc:
+        if pending.get("v") != 1:
+            raise ValueError("unsupported pending payload version")
+        ciphertext_value = pending.get("ciphertext")
+        wrapped_key = pending.get("data_key_ciphertext")
+        key_version = pending.get("key_version")
+        if not all(
+            isinstance(value, str) and value
+            for value in (ciphertext_value, wrapped_key, key_version)
+        ):
+            raise ValueError("incomplete pending payload")
+        secret_value = open_pending(
+            SealedSecret(
+                secret_ciphertext=ciphertext_value,
+                data_key_ciphertext=wrapped_key,
+                key_version=key_version,
+            ),
+            user.id,
+            kms,
+        )
+    except (ValueError, TypeError, AttributeError, KeyError, EnvelopeError) as exc:
         redis_client.delete(pending_key(user.id))
         logger.warning("totp.confirm.pending_payload_invalid user_id=%s", user.id)
         raise totp_setup_expired() from exc
@@ -149,7 +178,23 @@ def confirm_totp(
     user.totp_enabled = True
     db.commit()
     redis_client.delete(pending_key(user.id))
-    issue = issue_recovery_codes(user.id, settings.recovery_code_count)
+    try:
+        issue = issue_recovery_codes(user.id, settings.recovery_code_count)
+        recovery_info = RecoveryCodeInfo(
+            issued=issue.count,
+            backend=issue.backend,
+            persisted=issue.persisted,
+        )
+    except Exception:
+        # The binding is already committed; recovery codes are best effort.
+        logger.warning(
+            "totp.confirm.recovery_codes_failed user_id=%s",
+            user.id,
+            exc_info=True,
+        )
+        recovery_info = RecoveryCodeInfo(
+            issued=0, backend="stub", persisted=False
+        )
     logger.info(
         "totp.confirm.succeeded user_id=%s key_version=%s step=%s",
         user.id,
@@ -161,11 +206,7 @@ def confirm_totp(
         confirmed_at=now,
         key_version=sealed.key_version,
         last_used_step=step,
-        recovery_codes=RecoveryCodeInfo(
-            issued=issue.count,
-            backend=issue.backend,
-            persisted=issue.persisted,
-        ),
+        recovery_codes=recovery_info,
     )
 
 
