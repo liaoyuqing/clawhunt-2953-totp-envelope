@@ -1,0 +1,60 @@
+# Repository pre-commit check
+
+Runtime used for the recorded evidence: CPython 3.11.9 on Windows.
+
+- `python -m pytest -v`: 47 passed, 0 failed.
+- `python -m alembic current`: 20261208_0001 (head).
+- repo-queue `scan --source`: ok=true, upload_count=44, blocked_files=[], blocked_content=[].
+- Content grep for `cph_`, `ghp_`, `gho_`, `ghu_`, `github_pat_`, private-key headers, the
+  evidence database host and its password fragment: no matches.
+- The only password-shaped values in the tree are the fictional test fixture
+  (`tests/support.py`) and the local compose variable name; no production credential exists.
+
+## Tracked files (44 before this file)
+
+```text
+.env.example
+.gitignore
+README.md
+alembic.ini
+alembic/env.py
+alembic/script.py.mako
+alembic/versions/20261208_0001_create_iam_totp.py
+app/__init__.py
+app/api/__init__.py
+app/api/auth.py
+app/api/totp.py
+app/cli.py
+app/config.py
+app/crypto/__init__.py
+app/crypto/envelope.py
+app/crypto/kms.py
+app/db.py
+app/dependencies.py
+app/errors.py
+app/main.py
+app/models.py
+app/redis_store.py
+app/schemas.py
+app/security.py
+app/services/__init__.py
+app/services/recovery.py
+app/services/totp.py
+compose.yaml
+docs/evidence/README.md
+docs/evidence/alembic-current.txt
+docs/evidence/pytest-junit.xml
+docs/evidence/pytest-run.txt
+docs/evidence/schema.txt
+pyproject.toml
+requirements-dev.txt
+requirements.txt
+tests/__init__.py
+tests/conftest.py
+tests/support.py
+tests/test_acceptance.py
+tests/test_crypto.py
+tests/test_errors.py
+tests/test_flow.py
+tests/test_schema.py
+```

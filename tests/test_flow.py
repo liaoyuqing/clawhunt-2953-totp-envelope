@@ -1,0 +1,285 @@
+"""End-to-end behaviour of the binding, login and disable flows."""
+
+from __future__ import annotations
+
+import base64
+import urllib.parse
+
+import pytest
+from sqlalchemy import select, text
+
+from tests.support import (
+    LOGIN_PASSPHRASE,
+    access_token,
+    active_totp_row,
+    bearer,
+    code_for,
+    enable_totp,
+    login,
+    parse_secret,
+    seed_users,
+)
+
+WRONG_PASSPHRASE = "-".join(["wrong", "password", "2026"])
+
+
+def test_setup_response_contract_and_qr_png(client) -> None:
+    seed = seed_users()
+    token = access_token(client, seed, seed.member_login)
+    response = client.post("/api/iam/me/totp/setup", headers=bearer(token))
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert set(body) == {"otpauth_uri", "qr_png_base64", "issuer", "expires_in"}
+    assert body["issuer"] == "会员空间平台"
+    parsed = urllib.parse.urlparse(body["otpauth_uri"])
+    assert parsed.scheme == "otpauth" and parsed.netloc == "totp"
+    assert urllib.parse.unquote(parsed.path) == "/acme:member.one"
+    query = urllib.parse.parse_qs(parsed.query)
+    assert query["issuer"] == ["会员空间平台"]
+    assert len(query["secret"][0]) == 32
+    png = base64.b64decode(body["qr_png_base64"], validate=True)
+    assert png.startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_generic_member_is_not_forced_to_bind(client) -> None:
+    seed = seed_users()
+    response = login(client, seed, seed.member_login)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["scope"] == "session"
+    assert body["totp_setup_required"] is False
+    me = client.get("/api/iam/me", headers=bearer(body["access_token"]))
+    assert me.status_code == 200
+    assert me.json()["totp_enabled"] is False
+    assert me.json()["roles"] == ["member"]
+
+
+@pytest.mark.parametrize("role", ["executive", "ops_supervisor"])
+def test_policy_role_login_forces_binding_scope(client, role: str) -> None:
+    from app.db import get_session_factory
+    from app.models import User
+
+    seed = seed_users()
+    with get_session_factory()() as session:
+        user = session.get(User, seed.member_id)
+        user.roles = [role]
+        session.commit()
+    response = login(client, seed, seed.member_login)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["scope"] == "totp_setup"
+    assert body["totp_setup_required"] is True
+    token = body["access_token"]
+    blocked = client.get("/api/iam/me", headers=bearer(token))
+    assert blocked.status_code == 403
+    assert blocked.json()["code"] == "totp_setup_required"
+    assert client.post("/api/iam/me/totp/setup", headers=bearer(token)).status_code == 200
+
+
+def test_setup_token_cannot_disable(client) -> None:
+    seed = seed_users()
+    login_response = login(client, seed, seed.admin_login)
+    assert login_response.json()["scope"] == "totp_setup"
+    token = login_response.json()["access_token"]
+    setup = client.post("/api/iam/me/totp/setup", headers=bearer(token))
+    assert setup.status_code == 200
+    response = client.request(
+        "DELETE",
+        "/api/iam/me/totp",
+        headers=bearer(token),
+        json={"code": "123456", "password": LOGIN_PASSPHRASE},
+    )
+    assert response.status_code == 403
+    assert response.json()["code"] == "totp_setup_required"
+
+
+def test_confirm_with_wrong_code_keeps_pending_state(client) -> None:
+    seed = seed_users()
+    token = access_token(client, seed, seed.member_login)
+    setup = client.post("/api/iam/me/totp/setup", headers=bearer(token))
+    secret = parse_secret(setup.json()["otpauth_uri"])
+    wrong = code_for(secret, 5)
+    response = client.post(
+        "/api/iam/me/totp/confirm",
+        headers=bearer(token),
+        json={"code": wrong},
+    )
+    assert response.status_code == 401, response.text
+    assert response.json()["code"] == "invalid_totp_code"
+    from app.redis_store import get_redis, pending_key
+
+    assert get_redis().exists(pending_key(seed.member_id)) == 1
+    retry = client.post(
+        "/api/iam/me/totp/confirm",
+        headers=bearer(token),
+        json={"code": code_for(secret)},
+    )
+    assert retry.status_code == 200, retry.text
+
+
+def test_login_requires_code_after_binding(client) -> None:
+    seed = seed_users()
+    token = access_token(client, seed, seed.member_login)
+    secret = enable_totp(client, token)
+
+    missing = login(client, seed, seed.member_login)
+    assert missing.status_code == 401
+    assert missing.json()["code"] == "totp_required"
+
+    wrong = login(client, seed, seed.member_login, code=code_for(secret, 5))
+    assert wrong.status_code == 401
+    assert wrong.json()["code"] == "invalid_totp_code"
+
+    good = login(client, seed, seed.member_login, code=code_for(secret, 1))
+    assert good.status_code == 200, good.text
+    assert good.json()["scope"] == "session"
+    me = client.get("/api/iam/me", headers=bearer(good.json()["access_token"]))
+    assert me.status_code == 200
+    assert me.json()["totp_enabled"] is True
+
+
+def test_login_rejects_replayed_code(client) -> None:
+    seed = seed_users()
+    token = access_token(client, seed, seed.member_login)
+    secret = enable_totp(client, token)
+    code = code_for(secret, 1)
+    first = login(client, seed, seed.member_login, code=code)
+    assert first.status_code == 200, first.text
+    second = login(client, seed, seed.member_login, code=code)
+    assert second.status_code == 401
+    assert second.json()["code"] == "totp_code_reused"
+
+
+def test_setup_twice_is_rejected_once_enabled(client) -> None:
+    seed = seed_users()
+    token = access_token(client, seed, seed.member_login)
+    secret = enable_totp(client, token)
+    second = login(client, seed, seed.member_login, code=code_for(secret, 1))
+    session_token = second.json()["access_token"]
+    assert client.post(
+        "/api/iam/me/totp/setup", headers=bearer(session_token)
+    ).status_code == 409
+    confirm = client.post(
+        "/api/iam/me/totp/confirm",
+        headers=bearer(session_token),
+        json={"code": code_for(secret, 2)},
+    )
+    assert confirm.status_code == 409
+    assert confirm.json()["code"] == "totp_already_enabled"
+
+
+def test_member_can_disable_with_code_and_password(client) -> None:
+    seed = seed_users()
+    token = access_token(client, seed, seed.member_login)
+    secret = enable_totp(client, token)
+    session_token = login(
+        client, seed, seed.member_login, code=code_for(secret, 1)
+    ).json()["access_token"]
+
+    response = client.request(
+        "DELETE",
+        "/api/iam/me/totp",
+        headers=bearer(session_token),
+        json={"code": code_for(secret, 1), "password": LOGIN_PASSPHRASE},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["totp_enabled"] is False
+
+    row = active_totp_row(seed.member_id)
+    assert row is not None
+    assert row.deleted_at is not None
+    assert row.secret_ciphertext == ""
+    assert row.data_key_ciphertext == ""
+
+    from app.db import get_session_factory
+    from app.models import User
+
+    with get_session_factory()() as session:
+        user = session.get(User, seed.member_id)
+        assert user.totp_enabled is False
+
+    relogin = login(client, seed, seed.member_login)
+    assert relogin.status_code == 200
+    assert relogin.json()["scope"] == "session"
+
+
+def test_disable_rejects_wrong_password(client) -> None:
+    seed = seed_users()
+    token = access_token(client, seed, seed.member_login)
+    secret = enable_totp(client, token)
+    session_token = login(
+        client, seed, seed.member_login, code=code_for(secret, 1)
+    ).json()["access_token"]
+    response = client.request(
+        "DELETE",
+        "/api/iam/me/totp",
+        headers=bearer(session_token),
+        json={"code": code_for(secret, 2), "password": str(WRONG_PASSPHRASE)},
+    )
+    assert response.status_code == 401
+    assert response.json()["code"] == "invalid_password"
+    assert active_totp_row(seed.member_id).deleted_at is None
+
+
+def test_disable_rejects_wrong_code(client) -> None:
+    seed = seed_users()
+    token = access_token(client, seed, seed.member_login)
+    secret = enable_totp(client, token)
+    session_token = login(
+        client, seed, seed.member_login, code=code_for(secret, 1)
+    ).json()["access_token"]
+    response = client.request(
+        "DELETE",
+        "/api/iam/me/totp",
+        headers=bearer(session_token),
+        json={"code": code_for(secret, 5), "password": LOGIN_PASSPHRASE},
+    )
+    assert response.status_code == 401
+    assert response.json()["code"] == "invalid_totp_code"
+
+
+def test_disable_when_not_enabled(client) -> None:
+    seed = seed_users()
+    token = access_token(client, seed, seed.member_login)
+    response = client.request(
+        "DELETE",
+        "/api/iam/me/totp",
+        headers=bearer(token),
+        json={"code": "123456", "password": LOGIN_PASSPHRASE},
+    )
+    assert response.status_code == 409
+    assert response.json()["code"] == "totp_not_enabled"
+
+
+def test_rebinding_after_disable_creates_one_active_row(client) -> None:
+    seed = seed_users()
+    token = access_token(client, seed, seed.member_login)
+    first_secret = enable_totp(client, token)
+    session_token = login(
+        client, seed, seed.member_login, code=code_for(first_secret, 1)
+    ).json()["access_token"]
+    disabled = client.request(
+        "DELETE",
+        "/api/iam/me/totp",
+        headers=bearer(session_token),
+        json={"code": code_for(first_secret, 1), "password": LOGIN_PASSPHRASE},
+    )
+    assert disabled.status_code == 200, disabled.text
+
+    relogin = login(client, seed, seed.member_login)
+    new_token = relogin.json()["access_token"]
+    enable_totp(client, new_token)
+
+    from app.db import get_session_factory
+
+    with get_session_factory()() as session:
+        active = session.execute(
+            text(
+                "SELECT count(*) FROM user_totp WHERE user_id = :uid "
+                "AND deleted_at IS NULL"
+            ),
+            {"uid": seed.member_id},
+        ).scalar_one()
+        total = session.execute(text("SELECT count(*) FROM user_totp")).scalar_one()
+    assert active == 1
+    assert total == 2

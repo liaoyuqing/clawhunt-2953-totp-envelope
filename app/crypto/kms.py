@@ -1,0 +1,117 @@
+"""Key-management boundary for envelope encryption.
+
+The service only needs two operations from a KMS:
+
+* ``generate_data_key`` - a fresh 256-bit data key plus its wrapped form;
+* ``unwrap_data_key`` - recover the data key for an existing ``key_version``.
+
+``LocalKmsStub`` implements both locally with AES-256-GCM and a key-encryption
+key supplied through ``APP_KMS_MASTER_KEY_B64``.  A production deployment
+replaces this class with a cloud KMS adapter (see README, "KMS integration").
+"""
+
+from __future__ import annotations
+
+import base64
+import os
+from dataclasses import dataclass
+from typing import Protocol
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from app.config import Settings
+
+
+class KmsError(Exception):
+    """Raised when a data key cannot be generated or unwrapped."""
+
+
+@dataclass(frozen=True)
+class DataKey:
+    """A plaintext data key and its wrapped representation."""
+
+    plaintext: bytes
+    wrapped: str
+    key_version: str
+
+
+
+class KmsClient(Protocol):
+    backend: str
+    key_version: str
+
+    def generate_data_key(self) -> DataKey:
+        ...
+
+    def unwrap_data_key(self, wrapped: str, key_version: str) -> bytes:
+        ...
+
+
+class LocalKmsStub:
+    """Local AES-256-GCM key wrapping used for development and this delivery.
+
+    The KEK comes from the environment and is never persisted.  Each call to
+    ``generate_data_key`` creates a new random 256-bit data key so that every
+    secret has its own envelope.
+
+    """
+
+    backend = "local-stub"
+
+    def __init__(self, master_key: bytes, key_version: str) -> None:
+        if len(master_key) != 32:
+            raise KmsError("the local KEK must be 32 bytes")
+        self._kek = AESGCM(master_key)
+        self.key_version = key_version
+
+    def _aad(self, key_version: str) -> bytes:
+        return f"member-space-kms:dek:{key_version}".encode("utf-8")
+
+    def generate_data_key(self) -> DataKey:
+        plaintext = os.urandom(32)
+        nonce = os.urandom(12)
+        ciphertext = self._kek.encrypt(
+            nonce, plaintext, self._aad(self.key_version)
+        )
+        wrapped = base64.b64encode(nonce + ciphertext).decode("ascii")
+        return DataKey(
+            plaintext=plaintext,
+            wrapped=wrapped,
+            key_version=self.key_version,
+        )
+
+    def unwrap_data_key(self, wrapped: str, key_version: str) -> bytes:
+        if key_version != self.key_version:
+            raise KmsError("unknown key version")
+        try:
+            raw = base64.b64decode(wrapped, validate=True)
+        except ValueError as exc:
+            raise KmsError("wrapped data key is not valid base64") from exc
+        if len(raw) <= 12:
+            raise KmsError("wrapped data key is truncated")
+        try:
+            return self._kek.decrypt(
+                raw[:12], raw[12:], self._aad(key_version)
+            )
+        except InvalidTag as exc:
+            raise KmsError("wrapped data key failed authentication") from exc
+
+
+def build_kms(settings: Settings) -> KmsClient:
+    """Build the configured KMS adapter.
+
+    Only the local stub ships in this repository.  A cloud adapter must keep
+    the same ``KmsClient`` contract and honour ``key_version`` so old rows
+    stay decryptable after a rotation.
+
+    """
+    if settings.kms_backend != "local-stub":
+        raise KmsError(
+            "unsupported APP_KMS_BACKEND; the delivered build provides local-stub"
+        )
+    try:
+        master_key = base64.b64decode(settings.kms_master_key_b64, validate=True)
+    except Exception as exc:  # noqa: BLE001
+        raise KmsError("APP_KMS_MASTER_KEY_B64 is not valid base64") from exc
+    return LocalKmsStub(master_key, settings.kms_key_version)

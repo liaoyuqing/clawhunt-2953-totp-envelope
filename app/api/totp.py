@@ -1,0 +1,234 @@
+"""TOTP binding endpoints: setup, confirm and disable."""
+
+from __future__ import annotations
+
+import json
+import logging
+from datetime import datetime, timezone
+
+import redis
+from fastapi import APIRouter, Depends
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.config import Settings, get_settings
+from app.crypto.envelope import EnvelopeError, SealedSecret, open_secret, seal_secret
+from app.crypto.kms import KmsClient
+from app.db import get_db
+from app.dependencies import AuthContext, get_auth_context, get_kms, require_session
+from app.errors import (
+    invalid_password,
+    invalid_totp_code,
+    totp_already_enabled,
+    totp_not_enabled,
+    totp_required_role,
+    totp_setup_expired,
+)
+from app.models import UserTotp
+from app.redis_store import get_redis, pending_key
+from app.schemas import (
+    RecoveryCodeInfo,
+    TotpConfirmRequest,
+    TotpConfirmResponse,
+    TotpDisableRequest,
+    TotpDisableResponse,
+    TotpSetupResponse,
+)
+from app.security import verify_password
+from app.services.recovery import issue_recovery_codes
+from app.services.totp import (
+    TotpCodeInvalid,
+    generate_secret,
+    provisioning_uri,
+    render_qr_png_base64,
+    verify_code,
+)
+
+logger = logging.getLogger(__name__)
+router = APIRouter(prefix="/api/iam", tags=["totp"])
+
+
+@router.post("/me/totp/setup", response_model=TotpSetupResponse)
+def setup_totp(
+    context: AuthContext = Depends(get_auth_context),
+    settings: Settings = Depends(get_settings),
+    redis_client: redis.Redis = Depends(get_redis),
+) -> TotpSetupResponse:
+    """Create a pending 160-bit secret and return the otpauth URI and QR PNG.
+
+    The secret is written to Redis under ``totp:pending:{user_id}`` with a
+    ten minute TTL. It is not yet enabled and it is not stored in the
+    database. The response is the only place the secret is ever returned.
+    """
+    user = context.user
+    if user.totp_enabled:
+        raise totp_already_enabled()
+    secret = generate_secret()
+    uri = provisioning_uri(
+        secret,
+        context.org.org_code,
+        user.login_name,
+        settings.totp_issuer,
+    )
+    qr_png_base64 = render_qr_png_base64(uri)
+    ttl = settings.totp_pending_ttl_seconds
+    redis_client.set(
+        pending_key(user.id),
+        json.dumps(
+            {
+                "secret": secret,
+                "issued_at": datetime.now(timezone.utc).isoformat(),
+                "user_id": str(user.id),
+            }
+        ),
+        ex=ttl,
+    )
+    logger.info(
+        "totp.setup.issued user_id=%s ttl_seconds=%s", user.id, ttl
+    )
+    return TotpSetupResponse(
+        otpauth_uri=uri,
+        qr_png_base64=qr_png_base64,
+        issuer=settings.totp_issuer,
+        expires_in=ttl,
+    )
+
+
+@router.post("/me/totp/confirm", response_model=TotpConfirmResponse)
+def confirm_totp(
+    payload: TotpConfirmRequest,
+    context: AuthContext = Depends(get_auth_context),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    kms: KmsClient = Depends(get_kms),
+    redis_client: redis.Redis = Depends(get_redis),
+) -> TotpConfirmResponse:
+    """Verify the pending secret, envelope-encrypt it and enable TOTP.
+
+    A missing pending key means the ten minute window elapsed (or the flow was
+    never started); the stable error code is ``totp_setup_expired`` with HTTP
+    400. On success the plaintext secret is sealed and the Redis key removed.
+    """
+    user = context.user
+    if user.totp_enabled:
+        raise totp_already_enabled()
+    raw = redis_client.get(pending_key(user.id))
+    if raw is None:
+        raise totp_setup_expired()
+    try:
+        pending = json.loads(raw)
+        secret_value = pending.get("secret")
+        if not isinstance(secret_value, str) or not secret_value:
+            raise ValueError("missing pending secret")
+    except (ValueError, TypeError, AttributeError) as exc:
+        redis_client.delete(pending_key(user.id))
+        logger.warning("totp.confirm.pending_payload_invalid user_id=%s", user.id)
+        raise totp_setup_expired() from exc
+    try:
+        step = verify_code(
+            secret_value,
+            payload.code,
+            window=settings.totp_verify_window,
+        )
+    except TotpCodeInvalid:
+        raise invalid_totp_code()
+    sealed = seal_secret(secret_value, user.id, kms)
+    now = datetime.now(timezone.utc)
+    record = UserTotp(
+        org_id=user.org_id,
+        site_id=user.site_id,
+        user_id=user.id,
+        secret_ciphertext=sealed.secret_ciphertext,
+        data_key_ciphertext=sealed.data_key_ciphertext,
+        key_version=sealed.key_version,
+        confirmed_at=now,
+        last_used_step=step,
+        created_by=user.id,
+    )
+    db.add(record)
+    user.totp_enabled = True
+    db.commit()
+    redis_client.delete(pending_key(user.id))
+    issue = issue_recovery_codes(user.id, settings.recovery_code_count)
+    logger.info(
+        "totp.confirm.succeeded user_id=%s key_version=%s step=%s",
+        user.id,
+        sealed.key_version,
+        step,
+    )
+    return TotpConfirmResponse(
+        totp_enabled=True,
+        confirmed_at=now,
+        key_version=sealed.key_version,
+        last_used_step=step,
+        recovery_codes=RecoveryCodeInfo(
+            issued=issue.count,
+            backend=issue.backend,
+            persisted=issue.persisted,
+        ),
+    )
+
+
+@router.delete("/me/totp", response_model=TotpDisableResponse)
+def disable_totp(
+    payload: TotpDisableRequest,
+    context: AuthContext = Depends(require_session),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    kms: KmsClient = Depends(get_kms),
+    redis_client: redis.Redis = Depends(get_redis),
+) -> TotpDisableResponse:
+    """Disable TOTP only with both the current code and the login password.
+
+    Policy roles are checked first: they always receive HTTP 403 regardless
+    of the credentials they present. On success the ciphertext is erased,
+    the row is soft deleted and ``users.totp_enabled`` is cleared.
+    """
+    user = context.user
+    if settings.is_totp_required_for(list(user.roles or [])):
+        raise totp_required_role()
+    record = db.scalar(
+        select(UserTotp).where(
+            UserTotp.user_id == user.id,
+            UserTotp.deleted_at.is_(None),
+        )
+    )
+    if record is None or not user.totp_enabled:
+        raise totp_not_enabled()
+    if not verify_password(payload.password, user.password_hash):
+        raise invalid_password()
+    try:
+        secret = open_secret(
+            SealedSecret(
+                secret_ciphertext=record.secret_ciphertext,
+                data_key_ciphertext=record.data_key_ciphertext,
+                key_version=record.key_version,
+            ),
+            user.id,
+            kms,
+        )
+    except EnvelopeError:
+        logger.error("totp.disable.envelope_unreadable user_id=%s", user.id)
+        raise totp_not_enabled()
+    # Disabling already requires the login password. The code is checked
+    # without the replay guard so a code that was just used to log in still
+    # works inside the same thirty second step; replaying it for a second
+    # login is still rejected by the login endpoint.
+    try:
+        step = verify_code(
+            secret,
+            payload.code,
+            window=settings.totp_verify_window,
+        )
+    except TotpCodeInvalid:
+        raise invalid_totp_code()
+    now = datetime.now(timezone.utc)
+    record.last_used_step = max(record.last_used_step or 0, step)
+    record.deleted_at = now
+    record.secret_ciphertext = ""
+    record.data_key_ciphertext = ""
+    user.totp_enabled = False
+    db.commit()
+    redis_client.delete(pending_key(user.id))
+    logger.info("totp.disable.succeeded user_id=%s", user.id)
+    return TotpDisableResponse(totp_enabled=False, disabled_at=now)
