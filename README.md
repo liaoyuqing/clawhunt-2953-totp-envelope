@@ -42,7 +42,7 @@ app/
   main.py              FastAPI 应用与错误处理
   cli.py               建机构、建账号的运维命令
 alembic/versions/20261208_0001_create_iam_totp.py
-tests/                 65 条自动化测试
+tests/                 69 条自动化测试
 docs/evidence/         实跑证据
 ```
 
@@ -224,7 +224,7 @@ export TEST_REDIS_URL="redis://127.0.0.1:6379/5"
 python -m pytest -v
 ```
 
-当前结果：68 passed。证据见 `docs/evidence/pytest-run.txt` 与 `docs/evidence/pytest-junit.xml`。
+当前结果：69 passed。证据见 `docs/evidence/pytest-run.txt` 与 `docs/evidence/pytest-junit.xml`。
 四条验收标准的对应测试：
 
 | 验收 | 测试 |
@@ -245,6 +245,7 @@ python -m pytest -v
 - `tests/test_flow.py::test_disable_with_headers_only_succeeds`
 - `tests/test_flow.py::test_disable_conflicting_body_and_header_is_rejected`
 - `tests/test_flow.py::test_headers_are_ignored_when_switch_is_off`
+- `tests/test_flow.py::test_setup_response_disables_caching`
 - `tests/test_flow.py::test_confirm_rejects_older_step_for_active_row`
 - `tests/test_flow.py::test_disable_second_close_same_step_is_not_enabled`
 - `tests/test_flow.py::test_confirm_calls_recovery_stub_once`；同窗口/旧步进：`test_same_step_code_is_accepted`、`test_disable_rejects_older_step`

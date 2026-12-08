@@ -8,7 +8,7 @@ import logging
 from datetime import datetime, timezone
 
 import redis
-from fastapi import APIRouter, Body, Depends, Header
+from fastapi import APIRouter, Body, Depends, Header, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -95,7 +95,7 @@ def _resolve_disable_credentials(
 
 @router.post("/me/totp/setup", response_model=TotpSetupResponse)
 def setup_totp(
-    context: AuthContext = Depends(get_auth_context),
+    response: Response, context: AuthContext = Depends(get_auth_context),
     settings: Settings = Depends(get_settings),
     kms: KmsClient = Depends(get_kms),
     redis_client: redis.Redis = Depends(get_redis),
@@ -137,13 +137,13 @@ def setup_totp(
     logger.info(
         "totp.setup.issued user_id=%s ttl_seconds=%s", user.id, ttl
     )
+    response.headers.update({"Cache-Control": "no-store", "Pragma": "no-cache"})
     return TotpSetupResponse(
         otpauth_uri=uri,
         qr_png_base64=qr_png_base64,
         issuer=settings.totp_issuer,
         expires_in=ttl,
     )
-
 
 @router.post("/me/totp/confirm", response_model=TotpConfirmResponse)
 def confirm_totp(

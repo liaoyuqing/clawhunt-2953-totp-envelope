@@ -658,3 +658,12 @@ def test_recovery_code_failure_does_not_break_binding(client, monkeypatch) -> No
             {"uid": seed.member_id},
         ).scalar_one()
     assert active == 1
+
+
+def test_setup_response_disables_caching(client) -> None:
+    seed = seed_users()
+    token = access_token(client, seed, seed.member_login)
+    response = client.post("/api/iam/me/totp/setup", headers=bearer(token))
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["pragma"] == "no-cache"
